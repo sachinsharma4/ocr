@@ -1,0 +1,2476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF &amp; Image to Markdown OCR &amp; Universal Document Studio</title>
+
+  <!-- Guard against missing global Iterator helpers in older browser runtimes -->
+  <script>
+    if (typeof window.Iterator === 'undefined') {
+      window.Iterator = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())).constructor;
+    }
+  </script>
+
+  <!-- Google Fonts: Inter & JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+
+  <!-- Tailwind CSS with Typography Plugin -->
+  <script src="https://cdn.tailwindcss.com?plugins=typography"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'monospace'],
+          },
+        },
+      },
+    };
+  </script>
+
+  <!-- IndexedDB Transparent Asset Interceptor (Must run BEFORE PDF.js / Tesseract.js) -->
+  <script>
+    (function () {
+      const DB_NAME = 'pdf-md-studio-libs-v1';
+      const DB_VERSION = 1;
+      const STORE_WASM = 'wasm_binaries';
+      const STORE_OCR = 'ocr_models';
+
+      class DocStudioWasmCacheDB {
+        constructor() {
+          this.dbPromise = null;
+          this.telemetryListeners = new Set();
+        }
+
+        open() {
+          if (this.dbPromise) return this.dbPromise;
+          this.dbPromise = new Promise((resolve, reject) => {
+            if (!window.indexedDB) {
+              reject(new Error('IndexedDB is not supported in this browser.'));
+              return;
+            }
+            const req = indexedDB.open(DB_NAME, DB_VERSION);
+            req.onupgradeneeded = (e) => {
+              const db = e.target.result;
+              if (!db.objectStoreNames.contains(STORE_WASM)) {
+                db.createObjectStore(STORE_WASM, { keyPath: 'key' });
+              }
+              if (!db.objectStoreNames.contains(STORE_OCR)) {
+                db.createObjectStore(STORE_OCR, { keyPath: 'key' });
+              }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+          });
+          return this.dbPromise;
+        }
+
+        onTelemetry(fn) {
+          this.telemetryListeners.add(fn);
+          return () => this.telemetryListeners.delete(fn);
+        }
+
+        emit(event) {
+          this.telemetryListeners.forEach((fn) => {
+            try {
+              fn(event);
+            } catch (_) {}
+          });
+        }
+
+        async get(storeName, key) {
+          try {
+            const db = await this.open();
+            return await new Promise((resolve, reject) => {
+              const tx = db.transaction(storeName, 'readonly');
+              const req = tx.objectStore(storeName).get(key);
+              req.onsuccess = () => resolve(req.result || null);
+              req.onerror = () => reject(req.error);
+            });
+          } catch (err) {
+            console.warn('[DocStudioWasmCacheDB] get failed:', err);
+            return null;
+          }
+        }
+
+        async put(storeName, record) {
+          try {
+            const db = await this.open();
+            await new Promise((resolve, reject) => {
+              const tx = db.transaction(storeName, 'readwrite');
+              const req = tx.objectStore(storeName).put(record);
+              req.onsuccess = () => resolve();
+              req.onerror = () => reject(req.error);
+            });
+            this.emit({ type: 'updated', storeName, key: record.key });
+          } catch (err) {
+            console.warn('[DocStudioWasmCacheDB] put failed (quota or private mode):', err);
+          }
+        }
+
+        async getAll(storeName) {
+          try {
+            const db = await this.open();
+            return await new Promise((resolve, reject) => {
+              const tx = db.transaction(storeName, 'readonly');
+              const req = tx.objectStore(storeName).getAll();
+              req.onsuccess = () => resolve(req.result || []);
+              req.onerror = () => reject(req.error);
+            });
+          } catch (_) {
+            return [];
+          }
+        }
+
+        async clearAll() {
+          const db = await this.open();
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction([STORE_WASM, STORE_OCR], 'readwrite');
+            tx.objectStore(STORE_WASM).clear();
+            tx.objectStore(STORE_OCR).clear();
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+          });
+          this.emit({ type: 'cleared' });
+        }
+
+        async delete(storeName, key) {
+          try {
+            const db = await this.open();
+            await new Promise((resolve, reject) => {
+              const tx = db.transaction(storeName, 'readwrite');
+              const req = tx.objectStore(storeName).delete(key);
+              req.onsuccess = () => resolve();
+              req.onerror = () => reject(req.error);
+            });
+            this.emit({ type: 'updated', storeName, key });
+          } catch (err) {
+            console.warn('[DocStudioWasmCacheDB] delete failed:', err);
+          }
+        }
+
+        async getSummary() {
+          const [wasmItems, ocrItems] = await Promise.all([
+            this.getAll(STORE_WASM),
+            this.getAll(STORE_OCR),
+          ]);
+          const wasmBytes = wasmItems.reduce((acc, item) => acc + (item.byteSize || 0), 0);
+          const ocrBytes = ocrItems.reduce((acc, item) => acc + (item.byteSize || 0), 0);
+          return {
+            wasmItems,
+            ocrItems,
+            wasmBytes,
+            ocrBytes,
+            totalBytes: wasmBytes + ocrBytes,
+          };
+        }
+      }
+
+      const cacheDB = new DocStudioWasmCacheDB();
+      window.DocStudioCache = cacheDB;
+
+      function classifyCacheableUrl(urlStr) {
+        if (!urlStr || typeof urlStr !== 'string') return null;
+        if (!urlStr.startsWith('http://') && !urlStr.startsWith('https://')) return null;
+
+        // Always pass Hugging Face Hub / ONNX model streams straight to nativeFetch
+        if (
+          urlStr.includes('huggingface.co') ||
+          urlStr.includes('hf.co') ||
+          urlStr.includes('cdn-lfs') ||
+          urlStr.includes('@huggingface/transformers')
+        ) {
+          return null;
+        }
+
+        if (urlStr.includes('pandoc.wasm')) {
+          return { store: STORE_WASM, key: 'pandoc-wasm', label: 'Pandoc WASM', version: 'pandoc-wasm' };
+        }
+        if (urlStr.includes('typst_ts_web_compiler_bg.wasm')) {
+          return { store: STORE_WASM, key: 'typst-compiler-wasm', label: 'Typst Compiler WASM', version: '0.7.0' };
+        }
+        if (urlStr.includes('typst_ts_renderer_bg.wasm')) {
+          return { store: STORE_WASM, key: 'typst-renderer-wasm', label: 'Typst Renderer WASM', version: '0.7.0' };
+        }
+        if (
+          urlStr.includes('tesseract') ||
+          urlStr.includes('.traineddata') ||
+          urlStr.includes('tessdata')
+        ) {
+          const cleanName = urlStr.split('/').pop()?.split('?')[0] || urlStr;
+          const langMatch = cleanName.match(/^([a-z]{3}(?:_[a-z]+)?)\.traineddata/i);
+          return {
+            store: STORE_OCR,
+            key: `ocr:${cleanName}`,
+            label: langMatch ? `${langMatch[1]} (${cleanName})` : cleanName,
+            langCode: langMatch ? langMatch[1].toLowerCase() : null,
+            version: 'tesseract-v5',
+          };
+        }
+        if (urlStr.includes('pdf.worker.min.js')) {
+          return {
+            store: STORE_WASM,
+            key: 'pdfjs-worker',
+            label: 'PDF.js Worker',
+            version: '3.11.174',
+          };
+        }
+        return null;
+      }
+
+      const nativeFetch = window.fetch.bind(window);
+      window.nativeFetch = nativeFetch;
+
+      window.fetch = async function (input, init) {
+        const urlStr = typeof input === 'string' ? input : input?.url || '';
+        const method = (init?.method || (typeof input !== 'string' && input?.method) || 'GET').toUpperCase();
+        const meta = method === 'GET' ? classifyCacheableUrl(urlStr) : null;
+
+        if (!meta) {
+          return nativeFetch(input, init);
+        }
+
+        const cached = await cacheDB.get(meta.store, meta.key);
+        if (cached && cached.buffer && cached.buffer.byteLength > 0) {
+          cacheDB.emit({
+            type: 'hit',
+            key: meta.key,
+            label: meta.label,
+            byteSize: cached.byteSize,
+          });
+          return new Response(cached.buffer, {
+            status: 200,
+            statusText: 'OK (IndexedDB Cache)',
+            headers: {
+              'Content-Type': cached.contentType || 'application/octet-stream',
+              'Content-Length': String(cached.byteSize),
+              'X-Cache-Source': 'IndexedDB',
+            },
+          });
+        }
+
+        const response = await nativeFetch(input, init);
+        if (response.ok) {
+          const clone = response.clone();
+          const contentType = response.headers.get('Content-Type') || 'application/octet-stream';
+          clone
+            .arrayBuffer()
+            .then((buffer) => {
+              if (buffer && buffer.byteLength > 0) {
+                cacheDB.put(meta.store, {
+                  key: meta.key,
+                  label: meta.label,
+                  langCode: meta.langCode || null,
+                  url: urlStr,
+                  contentType,
+                  buffer,
+                  byteSize: buffer.byteLength,
+                  version: meta.version,
+                  cachedAt: Date.now(),
+                });
+              }
+            })
+            .catch(() => {});
+        }
+        return response;
+      };
+    })();
+  </script>
+
+  <!-- PDF.js (v3.11.174 UMD) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+
+  <!-- Tesseract.js (v5) -->
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+
+  <!-- Marked.js & DOMPurify -->
+  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.0.6/dist/purify.min.js"></script>
+
+  <style>
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    ::-webkit-scrollbar-track {
+      background: #F8FAFC;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #CBD5E1;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #94A3B8;
+    }
+    .drop-active {
+      border-color: #4F46E5 !important;
+      background-color: #EEF2FF !important;
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 font-sans min-h-screen flex flex-col selection:bg-indigo-100 selection:text-indigo-900 overflow-x-hidden">
+
+  <!-- Top Studio Navigation & Export Bar -->
+  <header class="bg-white border-b border-slate-200 sticky top-0 z-40 shadow-2xs">
+    <div class="max-w-[1800px] mx-auto px-3 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
+
+      <!-- Left: Brand Identity & IndexedDB Cache Status Pill -->
+      <div class="flex items-center gap-3 min-w-0">
+        <div class="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs shrink-0">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+          </svg>
+        </div>
+        <div class="min-w-0">
+          <div class="flex flex-wrap items-center gap-2">
+            <h1 class="text-sm sm:text-base font-bold text-slate-900 tracking-tight truncate">
+              PDF &amp; Image to Markdown OCR Studio
+            </h1>
+            <button id="openCacheModalBtn" type="button" class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200 hover:border-indigo-200 transition cursor-pointer" title="Manage IndexedDB WASM & OCR Library Cache">
+              <span id="idbHeaderDot" class="w-2 h-2 rounded-full bg-amber-400"></span>
+              <span>IDB Cache: <span id="idbHeaderSize">0.0 MB</span></span>
+            </button>
+          </div>
+          <p class="text-[11px] text-slate-500 truncate">
+            SmolVLM-256M Vision OCR (Web CPU Default • WebGPU Toggle) • Tesseract.js v5 • Pandoc &amp; Typst WASM
+          </p>
+        </div>
+      </div>
+
+      <!-- Center: OCR Engine Toggle, Web CPU/WebGPU Backend Toggle, Language Picker, View Mode & Upload -->
+      <div class="flex flex-wrap items-center gap-2">
+        <!-- OCR Engine Toggle: Vision VLM (Default) vs Tesseract.js (Optional) -->
+        <div class="inline-flex rounded-xl bg-indigo-50/80 p-0.5 border border-indigo-200" role="group" aria-label="OCR Engine Toggle">
+          <button id="engineVlmBtn" type="button" data-engine="vlm" class="engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-600 text-white shadow-2xs transition cursor-pointer" title="Default: SmolVLM-256M Vision Model (<2 GB total footprint)">
+            Vision VLM
+          </button>
+          <button id="engineTesseractBtn" type="button" data-engine="tesseract" class="engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-medium text-indigo-900 hover:bg-white/80 transition cursor-pointer" title="Optional Toggle: Tesseract.js v5 classical OCR">
+            Tesseract v5
+          </button>
+        </div>
+
+        <!-- VLM Compute Backend Toggle: Web CPU (WASM Default) vs WebGPU (Optional) -->
+        <div id="vlmBackendGroup" class="inline-flex rounded-xl bg-emerald-50/80 p-0.5 border border-emerald-200" role="group" aria-label="VLM Compute Backend Toggle">
+          <button id="backendCpuBtn" type="button" data-backend="wasm" class="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white shadow-2xs transition cursor-pointer" title="Default: Web CPU (WASM) — maximum browser compatibility and stable memory">
+            Web CPU
+          </button>
+          <button id="backendGpuBtn" type="button" data-backend="webgpu" class="px-2.5 py-1 rounded-lg text-xs font-medium text-emerald-900 hover:bg-white/80 transition cursor-pointer" title="Optional Toggle: WebGPU hardware acceleration (requires compatible GPU)">
+            WebGPU
+          </button>
+        </div>
+
+        <!-- Multi-Language & Mixed-Script Selector Trigger (Used by Tesseract v5) -->
+        <div class="relative">
+          <button id="langPickerTrigger" type="button" class="inline-flex items-center gap-2 bg-slate-100 hover:bg-indigo-50/70 px-3 py-1.5 rounded-xl border border-slate-200 hover:border-indigo-300 transition cursor-pointer" title="Configure Tesseract Multi-Language / Mixed-Script OCR">
+            <svg class="w-3.5 h-3.5 text-indigo-600 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3 5h12M9 3v2m1.048 9.5A18.022 18.022 0 016.412 9m6.088 9h7M11 21l5-10 5 10M12.751 5C11.783 10.77 8.07 15.61 3 18.129" />
+            </svg>
+            <span class="text-[11px] font-semibold text-slate-500 hidden sm:inline">Langs:</span>
+            <span id="activeLangComboBadge" class="text-xs font-mono font-bold text-indigo-700 bg-white px-2 py-0.5 rounded-md border border-indigo-200 shadow-2xs">
+              eng+hin
+            </span>
+            <svg class="w-3.5 h-3.5 text-slate-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
+            </svg>
+          </button>
+
+          <!-- Popover -->
+          <div id="langPickerPopover" class="hidden absolute left-0 sm:left-auto sm:right-0 mt-2 w-[340px] sm:w-[440px] bg-white border border-slate-200 rounded-2xl shadow-2xl z-50 p-4 flex flex-col gap-3.5">
+            <div class="flex items-start justify-between gap-2 border-b border-slate-100 pb-2.5">
+              <div>
+                <h3 class="text-xs font-bold uppercase tracking-wider text-slate-800">Tesseract Multi-Language OCR</h3>
+                <p class="text-[11px] text-slate-500 mt-0.5">
+                  Used when toggled to <strong class="text-slate-700">Tesseract v5</strong>. Vision VLM handles layout &amp; text directly.
+                </p>
+              </div>
+              <button id="closeLangPopoverBtn" type="button" class="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+
+            <div>
+              <span class="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Mixed-Language Presets</span>
+              <div id="langPresetsGrid" class="flex flex-wrap gap-1.5"></div>
+            </div>
+
+            <div>
+              <div class="flex items-center justify-between mb-1.5">
+                <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Toggle Languages (1 to 4+ active)</span>
+                <span id="selectedLangCountLabel" class="text-[11px] font-mono font-semibold text-indigo-600">2 selected</span>
+              </div>
+              <div id="langChipsGrid" class="grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-48 overflow-y-auto pr-1"></div>
+            </div>
+
+            <div class="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="text-[11px] text-slate-500">Combo:</span>
+                <code id="popoverComboPreview" class="text-xs font-mono font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100 truncate">eng+hin</code>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <button id="applyLangToAllPagesBtn" type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 transition">
+                  Apply to All Pages
+                </button>
+                <button id="reOcrAllPagesBtn" type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition">
+                  Re-OCR All
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- View Mode Segmented Switcher -->
+        <div class="inline-flex rounded-xl bg-slate-100 p-0.5 border border-slate-200" role="group" aria-label="Workspace View Mode">
+          <button type="button" data-view="split" class="view-btn px-2.5 py-1 rounded-lg text-xs font-semibold bg-white text-indigo-600 shadow-2xs transition">
+            Split
+          </button>
+          <button type="button" data-view="editor" class="view-btn px-2.5 py-1 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 transition">
+            Editor
+          </button>
+          <button type="button" data-view="preview" class="view-btn px-2.5 py-1 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 transition">
+            Preview
+          </button>
+        </div>
+
+        <!-- Load Sample Document Button -->
+        <button id="sampleDocBtn" type="button" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-white text-slate-700 border border-slate-200 hover:border-indigo-300 hover:bg-slate-50 transition active:scale-[0.99]" title="Generate & OCR a Sample Document">
+          <svg class="w-3.5 h-3.5 text-emerald-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+          </svg>
+          <span class="hidden md:inline">Sample Scan</span>
+          <span class="md:hidden">Sample</span>
+        </button>
+
+        <!-- Upload PDF or Images Button -->
+        <label for="mediaFileInput" class="cursor-pointer inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition shadow-xs active:scale-[0.99]">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+          </svg>
+          <span>Upload PDF / Images</span>
+          <input
+            id="mediaFileInput"
+            type="file"
+            multiple
+            accept="application/pdf,image/*,.pdf,.png,.jpg,.jpeg,.webp,.bmp,.gif,.tif,.tiff"
+            class="hidden"
+          />
+        </label>
+      </div>
+
+      <!-- Right: Universal Export Suite -->
+      <div class="flex flex-wrap items-center gap-1.5 bg-slate-100 px-2.5 py-1.5 rounded-xl border border-slate-200">
+        <button id="exportMdBtn" type="button" class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-white text-slate-700 border border-slate-200 hover:border-slate-400 hover:text-slate-900 transition" title="Download UTF-8 Markdown (.md)">
+          <span class="w-1.5 h-1.5 rounded-full bg-emerald-500"></span>
+          <span>.md</span>
+        </button>
+
+        <button id="exportDocxBtn" type="button" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-white text-sky-700 border border-slate-200 hover:border-sky-400 hover:bg-sky-50 transition" title="Convert Markdown to Word (.docx) via Pandoc WASM + WASI 0.4.2">
+          <span id="pandocDotDocx" class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+          <span>.docx</span>
+        </button>
+
+        <button id="exportTexBtn" type="button" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-white text-purple-700 border border-slate-200 hover:border-purple-400 hover:bg-purple-50 transition" title="Convert Markdown to standalone LaTeX (.tex) via Pandoc WASM">
+          <span id="pandocDotTex" class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
+          <span>.tex</span>
+        </button>
+
+        <button id="exportPdfBtn" type="button" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 transition shadow-2xs" title="Compile Markdown -> Typst -> Vector PDF via Pandoc WASM + Typst WASM">
+          <span id="typstDotPdf" class="w-1.5 h-1.5 rounded-full bg-emerald-200"></span>
+          <span>.pdf (Typst)</span>
+        </button>
+
+        <button id="viewTypstBtn" type="button" class="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-mono font-medium text-slate-600 hover:text-indigo-600 hover:bg-white transition" title="Inspect generated Typst (.typ) markup">
+          <span>.typ</span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Sub-Bar: Engine Readiness Telemetry & Active Task Progress -->
+    <div id="statusBanner" class="bg-slate-50 border-t border-slate-200 px-4 py-1.5 text-xs flex flex-wrap items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center gap-3 text-[11px]">
+        <span class="inline-flex items-center gap-1.5 text-slate-600">
+          <span id="statusVisionDot" class="w-2 h-2 rounded-full bg-emerald-600"></span>
+          <span>Vision VLM (SmolVLM-256M): <strong id="statusVisionText" class="text-slate-800 font-semibold">Web CPU (Default)</strong></span>
+        </span>
+        <span class="text-slate-300">|</span>
+        <span class="inline-flex items-center gap-1.5 text-slate-600">
+          <span id="statusTesseractDot" class="w-2 h-2 rounded-full bg-emerald-500"></span>
+          <span>Tesseract.js v5: <strong id="statusTesseractText" class="text-slate-800 font-semibold">Optional Toggle</strong></span>
+        </span>
+        <span class="text-slate-300">|</span>
+        <span class="inline-flex items-center gap-1.5 text-slate-600">
+          <span id="statusPandocDot" class="w-2 h-2 rounded-full bg-amber-400"></span>
+          <span>Pandoc WASM: <strong id="statusPandocText" class="text-slate-800 font-semibold">Checking...</strong></span>
+        </span>
+        <span class="text-slate-300">|</span>
+        <span class="inline-flex items-center gap-1.5 text-slate-600">
+          <span id="statusTypstDot" class="w-2 h-2 rounded-full bg-amber-400"></span>
+          <span>Typst WASM: <strong id="statusTypstText" class="text-slate-800 font-semibold">Checking...</strong></span>
+        </span>
+      </div>
+
+      <div id="taskProgressBox" class="hidden flex items-center gap-2.5 ml-auto">
+        <svg class="w-3.5 h-3.5 animate-spin text-indigo-600 shrink-0" fill="none" viewBox="0 0 24 24">
+          <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+          <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
+        </svg>
+        <span id="taskProgressLabel" class="text-[11px] font-semibold text-indigo-700 truncate max-w-[240px] sm:max-w-md">Processing...</span>
+        <div class="w-28 sm:w-36 bg-slate-200 rounded-full h-1.5 overflow-hidden">
+          <div id="taskProgressFill" class="bg-indigo-600 h-full rounded-full transition-all duration-150" style="width: 0%"></div>
+        </div>
+        <span id="taskProgressPct" class="text-[11px] font-mono font-semibold text-slate-700 w-9 text-right">0%</span>
+        <button id="cancelOcrBtn" type="button" class="hidden px-2 py-0.5 rounded-md text-[11px] font-semibold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 transition">
+          Cancel
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Studio Workspace -->
+  <div id="mainDropContainer" class="flex-1 flex flex-col lg:flex-row max-w-[1800px] w-full mx-auto p-3 sm:p-4 gap-3 relative">
+
+    <!-- Collapsible Left Sidebar: Pages / Images Source Queue -->
+    <aside id="pagesSidebar" class="w-full lg:w-64 xl:w-72 bg-white border border-slate-200 rounded-2xl flex flex-col shrink-0 overflow-hidden shadow-2xs transition-all">
+      <div class="px-3.5 py-2.5 border-b border-slate-200 flex items-center justify-between bg-slate-50/80">
+        <div class="flex items-center gap-2">
+          <svg class="w-4 h-4 text-indigo-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z" />
+          </svg>
+          <h2 class="text-xs font-bold uppercase tracking-wider text-slate-700">Pages / Images</h2>
+          <span id="pageCountPill" class="text-[11px] font-mono font-semibold px-1.5 py-0.5 rounded-md bg-indigo-50 text-indigo-700 border border-indigo-100">0</span>
+        </div>
+        <div class="flex items-center gap-1">
+          <button id="clearItemsBtn" type="button" class="hidden px-1.5 py-0.5 rounded text-[11px] font-medium text-slate-400 hover:text-rose-600 transition" title="Clear loaded pages & images">
+            Clear
+          </button>
+          <button id="collapseSidebarBtn" type="button" class="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 transition" title="Collapse Sidebar">
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M11 19l-7-7 7-7m8 14l-7-7 7-7" />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div id="sidebarBody" class="flex-1 flex flex-col overflow-hidden">
+        <div class="p-2.5 border-b border-slate-100 flex flex-col gap-2">
+          <div id="sidebarDropZone" class="p-3 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50/70 hover:border-indigo-400 hover:bg-indigo-50/40 transition cursor-pointer text-center">
+            <p class="text-xs font-semibold text-slate-700">Drop PDF or Images here</p>
+            <p class="text-[10px] text-slate-500 mt-0.5">PDF, PNG, JPG, WEBP, BMP, GIF, TIFF</p>
+          </div>
+
+          <div class="flex items-center justify-between px-1">
+            <label class="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600 cursor-pointer select-none">
+              <input id="appendModeCheckbox" type="checkbox" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500" checked />
+              <span>Append new uploads</span>
+            </label>
+            <button id="addMoreImagesBtn" type="button" class="text-[11px] font-semibold text-indigo-600 hover:text-indigo-700">
+              + Add Files
+            </button>
+          </div>
+        </div>
+
+        <div id="pageThumbnailsList" class="flex-1 overflow-y-auto p-2.5 flex lg:flex-col gap-2.5">
+          <div id="noPagesPlaceholder" class="w-full py-8 px-3 text-center text-xs text-slate-400">
+            No PDF pages or images queued.<br />
+            Drop files above or click <span class="text-indigo-600 font-semibold">Sample Scan</span>.
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <button id="expandSidebarBtn" type="button" class="hidden self-start bg-white border border-slate-200 hover:border-indigo-400 text-slate-700 px-2.5 py-2 rounded-xl text-xs font-semibold items-center gap-1.5 shadow-2xs">
+      <svg class="w-4 h-4 text-indigo-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+        <path stroke-linecap="round" stroke-linejoin="round" d="M13 5l7 7-7 7M5 5l7 7-7 7" />
+      </svg>
+      <span>Pages / Images</span>
+    </button>
+
+    <!-- Center/Right: Split-Screen Markdown Editor & Sanitized Live Preview -->
+    <main id="workspaceGrid" class="flex-1 grid grid-cols-1 lg:grid-cols-2 gap-3 min-h-[72vh]">
+
+      <!-- Left Pane: Editable Markdown Editor -->
+      <section id="editorPane" class="bg-white border border-slate-200 rounded-2xl flex flex-col overflow-hidden shadow-2xs">
+        <div class="px-3 py-2 border-b border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="w-2 h-2 rounded-full bg-indigo-600 shrink-0"></span>
+            <span class="text-xs font-bold uppercase tracking-wider text-slate-700">Markdown Editor</span>
+            <span id="activeDocName" class="text-[11px] font-mono text-slate-500 truncate max-w-[140px] sm:max-w-[200px]">document.md</span>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-1">
+            <button type="button" data-md="bold" class="md-tool px-2 py-1 rounded-md text-xs font-bold bg-white text-slate-700 border border-slate-200 hover:border-indigo-400 transition" title="Bold (**text**)">B</button>
+            <button type="button" data-md="italic" class="md-tool px-2 py-1 rounded-md text-xs italic bg-white text-slate-700 border border-slate-200 hover:border-indigo-400 transition" title="Italic (*text*)">I</button>
+            <button type="button" data-md="h1" class="md-tool px-2 py-1 rounded-md text-xs font-mono bg-white text-slate-700 border border-slate-200 hover:border-indigo-400 transition" title="Heading 1">H1</button>
+            <button type="button" data-md="h2" class="md-tool px-2 py-1 rounded-md text-xs font-mono bg-white text-slate-700 border border-slate-200 hover:border-indigo-400 transition" title="Heading 2">H2</button>
+            <button type="button" data-md="list" class="md-tool px-2 py-1 rounded-md text-xs font-mono bg-white text-slate-700 border border-slate-200 hover:border-indigo-400 transition" title="Bullet List">• List</button>
+            <button type="button" data-md="code" class="md-tool px-2 py-1 rounded-md text-xs font-mono bg-white text-slate-700 border border-slate-200 hover:border-indigo-400 transition" title="Code Block">&lt;/&gt;</button>
+            <button type="button" data-md="math" class="md-tool px-2 py-1 rounded-md text-xs font-mono bg-white text-slate-700 border border-slate-200 hover:border-indigo-400 transition" title="LaTeX Math Block">$$</button>
+            <button type="button" data-md="table" class="md-tool px-2 py-1 rounded-md text-xs font-mono bg-white text-slate-700 border border-slate-200 hover:border-indigo-400 transition" title="Insert Table">Table</button>
+            <button id="copyMarkdownBtn" type="button" class="ml-1 px-2.5 py-1 rounded-md text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition" title="Copy Markdown to Clipboard">
+              Copy
+            </button>
+          </div>
+        </div>
+
+        <textarea
+          id="markdownEditor"
+          dir="auto"
+          spellcheck="false"
+          placeholder="OCR-extracted Markdown from your PDF pages or images appears here. Edit freely or export to .md, .docx, .tex, or typeset .pdf..."
+          class="flex-1 w-full p-4 sm:p-5 bg-white text-slate-800 font-mono text-xs sm:text-sm leading-relaxed resize-none focus:outline-none"
+        ></textarea>
+
+        <div class="px-4 py-1.5 border-t border-slate-200 bg-slate-50/80 flex items-center justify-between text-[11px] font-mono text-slate-500">
+          <div class="flex items-center gap-3">
+            <span id="statLines">0 lines</span>
+            <span id="statWords">0 words</span>
+            <span id="statChars">0 chars</span>
+          </div>
+          <span id="ocrConfidenceLabel" class="text-emerald-700 font-semibold hidden">Engine: --</span>
+        </div>
+      </section>
+
+      <!-- Right Pane: Live Sanitized Markdown Preview -->
+      <section id="previewPane" class="bg-white border border-slate-200 rounded-2xl flex flex-col overflow-hidden shadow-2xs">
+        <div class="px-4 py-2.5 border-b border-slate-200 bg-slate-50/80 flex items-center justify-between">
+          <div class="flex items-center gap-2">
+            <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+            <span class="text-xs font-bold uppercase tracking-wider text-slate-700">Live Markdown Preview</span>
+          </div>
+          <span class="text-[11px] text-slate-400">Marked.js + DOMPurify</span>
+        </div>
+
+        <div id="markdownPreview" dir="auto" class="flex-1 p-5 sm:p-6 overflow-y-auto prose prose-slate prose-sm sm:prose-base max-w-none prose-headings:font-bold prose-a:text-indigo-600 prose-pre:bg-slate-900 prose-pre:text-slate-100 prose-blockquote:border-indigo-500"></div>
+      </section>
+    </main>
+
+    <!-- Full-Window Drag & Drop Overlay -->
+    <div id="dragOverlay" class="hidden fixed inset-0 z-50 bg-indigo-950/75 backdrop-blur-xs border-4 border-dashed border-indigo-400 m-4 rounded-3xl flex flex-col items-center justify-center pointer-events-none">
+      <div class="w-16 h-16 rounded-2xl bg-white/10 text-white flex items-center justify-center mb-4 border border-white/20">
+        <svg class="w-8 h-8" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+        </svg>
+      </div>
+      <p class="text-xl font-bold text-white">Drop PDFs or Images (PNG, JPG, WEBP, BMP, TIFF)</p>
+      <p class="text-sm text-indigo-200 mt-1">Default Web CPU Vision VLM (SmolVLM-256M) with WebGPU &amp; Tesseract toggles</p>
+    </div>
+  </div>
+
+  <!-- Modal 1: High-DPI Page / Image Inspection Modal -->
+  <div id="pageInspectModal" class="hidden fixed inset-0 z-50 bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="bg-white border border-slate-200 rounded-2xl max-w-4xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+      <div class="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+        <div>
+          <h3 id="inspectModalTitle" class="text-sm font-bold text-slate-900">Source Inspection</h3>
+          <p id="inspectModalMeta" class="text-[11px] text-slate-500">High-resolution OCR input canvas</p>
+        </div>
+        <button id="closeInspectModalBtn" type="button" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+      <div class="flex-1 overflow-auto p-4 bg-slate-100 flex justify-center">
+        <img id="inspectModalImg" src="" alt="Rendered page or image preview" class="max-w-full h-auto rounded-lg border border-slate-200 shadow-md" />
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 2: Typst (.typ) Source & Compilation Timing Inspector -->
+  <div id="typstSourceModal" class="hidden fixed inset-0 z-50 bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="bg-white border border-slate-200 rounded-2xl max-w-3xl w-full max-h-[85vh] flex flex-col overflow-hidden shadow-2xl">
+      <div class="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
+        <div>
+          <h3 class="text-sm font-bold text-slate-900">Generated Typst (.typ) Markup</h3>
+          <p id="typstModalMeta" class="text-[11px] text-slate-500">Transpiled via Pandoc WASM + WASI Shim 0.4.2</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button id="downloadTypstFileBtn" type="button" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition">
+            Download .typ
+          </button>
+          <button id="closeTypstModalBtn" type="button" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="flex-1 overflow-auto p-4 bg-slate-900">
+        <pre id="typstSourceCode" class="font-mono text-xs text-emerald-300 whitespace-pre-wrap leading-relaxed"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 3: IndexedDB Library & WASM Asset Cache Manager -->
+  <div id="cacheManagerModal" class="hidden fixed inset-0 z-50 bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="bg-white border border-slate-200 rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+      <div class="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+        <div>
+          <div class="flex items-center gap-2">
+            <h3 class="text-base font-bold text-slate-900">IndexedDB Offline Library &amp; WASM Cache</h3>
+            <span class="px-2 py-0.5 rounded-md text-[11px] font-mono bg-indigo-50 text-indigo-700 border border-indigo-100">pdf-md-studio-libs-v1</span>
+          </div>
+          <p class="text-xs text-slate-500 mt-0.5">
+            WASM binaries and OCR models stay local in your browser under a &lt;2 GB footprint.
+          </p>
+        </div>
+        <button id="closeCacheModalBtn" type="button" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="p-5 overflow-y-auto flex flex-col gap-4">
+        <div class="bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">Total Persisted IDB Storage</span>
+            <div class="flex items-baseline gap-2 mt-0.5">
+              <span id="modalTotalCacheSize" class="text-2xl font-bold text-slate-900">0.0 MB</span>
+              <span id="modalCacheItemCount" class="text-xs text-slate-500">(0 cached assets)</span>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <button id="precacheAllBtn" type="button" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition shadow-xs">
+              <span>Pre-cache Vision VLM + WASM</span>
+            </button>
+            <button id="clearCacheBtn" type="button" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-white text-rose-600 border border-rose-200 hover:bg-rose-50 transition">
+              <span>Clear Cache</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="flex flex-col gap-2.5">
+          <h4 class="text-xs font-bold uppercase tracking-wider text-slate-500">Vision &amp; Core Engine Binaries</h4>
+
+          <div class="border border-slate-200 rounded-xl p-3 flex items-center justify-between gap-3">
+            <div>
+              <p class="text-xs font-bold text-slate-800">SmolVLM-256M-Instruct (q4 quantized)</p>
+              <p id="cacheCardVisionMetaDesc" class="text-[11px] text-slate-500">Default Web CPU (WASM) Vision OCR via @huggingface/transformers (&lt;2 GB footprint)</p>
+            </div>
+            <div class="text-right shrink-0">
+              <span id="cacheCardVisionBadge" class="inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Web CPU Ready</span>
+            </div>
+          </div>
+
+          <div class="border border-slate-200 rounded-xl p-3 flex items-center justify-between gap-3">
+            <div>
+              <p class="text-xs font-bold text-slate-800">Pandoc WASM (WASI Shim 0.4.2)</p>
+              <p class="text-[11px] text-slate-500">Markdown &rarr; Word (.docx), LaTeX (.tex), and Typst (.typ)</p>
+            </div>
+            <div class="text-right shrink-0">
+              <span id="cacheCardPandocBadge" class="inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">Not Cached</span>
+              <p id="cacheCardPandocMeta" class="text-[11px] font-mono text-slate-400 mt-0.5">~55.0 MB</p>
+            </div>
+          </div>
+
+          <div class="border border-slate-200 rounded-xl p-3 flex items-center justify-between gap-3">
+            <div>
+              <p class="text-xs font-bold text-slate-800">Typst Web Compiler WASM (v0.7.0)</p>
+              <p class="text-[11px] text-slate-500">Compiles Typst markup into publication vector PDFs</p>
+            </div>
+            <div class="text-right shrink-0">
+              <span id="cacheCardTypstBadge" class="inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">Not Cached</span>
+              <p id="cacheCardTypstMeta" class="text-[11px] font-mono text-slate-400 mt-0.5">~14.5 MB</p>
+            </div>
+          </div>
+
+          <div class="border border-slate-200 rounded-xl p-3 flex items-center justify-between gap-3">
+            <div>
+              <p class="text-xs font-bold text-slate-800">Tesseract.js v5 Core &amp; Language Traineddata</p>
+              <p id="cacheCardOcrFiles" class="text-[11px] text-slate-500">Optional toggle engine assets</p>
+            </div>
+            <div class="text-right shrink-0">
+              <span id="cacheCardOcrBadge" class="inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">Not Cached</span>
+              <p id="cacheCardOcrMeta" class="text-[11px] font-mono text-slate-400 mt-0.5">0.0 MB</p>
+            </div>
+          </div>
+        </div>
+
+        <div>
+          <h4 class="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">Stored IndexedDB Entries</h4>
+          <div id="cacheEntriesList" class="border border-slate-200 rounded-xl divide-y divide-slate-100 max-h-44 overflow-y-auto text-xs">
+            <div class="p-3 text-center text-slate-400">No cached entries yet.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Banner -->
+  <div id="toast" class="fixed bottom-5 right-5 z-50 transform translate-y-20 opacity-0 pointer-events-none transition-all duration-300 bg-slate-900 text-white border border-slate-700 px-4 py-3 rounded-xl shadow-xl flex items-center gap-2.5 text-xs sm:text-sm font-medium max-w-md">
+    <span id="toastBadge" class="w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0"></span>
+    <span id="toastText">Ready</span>
+  </div>
+
+  <!-- ES Module: Vision VLM (SmolVLM-256M via @huggingface/transformers) + Tesseract.js v5 + Pandoc/Typst WASM -->
+  <script type="module">
+    import {
+      WASI,
+      File,
+      OpenFile,
+      ConsoleStdout,
+      PreopenDirectory,
+    } from 'https://cdn.jsdelivr.net/npm/@bjorn3/browser_wasi_shim@0.4.2/+esm';
+
+    import {
+      AutoProcessor,
+      AutoModelForVision2Seq,
+      RawImage,
+      env as transformersEnv,
+    } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1/+esm';
+
+    // Configure Transformers.js safely for browser execution
+    transformersEnv.allowLocalModels = false;
+    transformersEnv.useBrowserCache = true;
+
+    if (window.pdfjsLib) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc =
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    }
+
+    if (window.marked) {
+      marked.setOptions({ gfm: true, breaks: true });
+    }
+
+    const cacheDB = window.DocStudioCache;
+
+    function formatMB(bytes) {
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
+
+    /**
+     * =========================================================================
+     * Vision VLM Engine (SmolVLM-256M-Instruct via Transformers.js)
+     * Default backend: Web CPU ('wasm') with optional 'webgpu' toggle
+     * =========================================================================
+     */
+    class VisionVlmOcrEngine {
+      constructor() {
+        this.modelId = 'HuggingFaceTB/SmolVLM-256M-Instruct';
+        this.processor = null;
+        this.model = null;
+        this.device = 'wasm'; // Web CPU ('wasm') is default
+        this.loadedDevice = null;
+        this.loadingPromise = null;
+      }
+
+      setDevice(targetDevice) {
+        if (this.device !== targetDevice) {
+          this.device = targetDevice;
+          // Reset cached model if switching between Web CPU and WebGPU
+          if (this.loadedDevice && this.loadedDevice !== targetDevice) {
+            this.model = null;
+            this.loadingPromise = null;
+            this.loadedDevice = null;
+          }
+          const label = targetDevice === 'wasm' ? 'Web CPU (Default)' : 'WebGPU (Optional)';
+          this.updateUiStatus('idle', label);
+        }
+      }
+
+      updateUiStatus(state, labelText) {
+        const dot = document.getElementById('statusVisionDot');
+        const txt = document.getElementById('statusVisionText');
+        const badge = document.getElementById('cacheCardVisionBadge');
+        if (dot) {
+          dot.className =
+            state === 'ready'
+              ? 'w-2 h-2 rounded-full bg-emerald-500'
+              : state === 'loading'
+              ? 'w-2 h-2 rounded-full bg-indigo-500 animate-pulse'
+              : 'w-2 h-2 rounded-full bg-emerald-600';
+        }
+        if (txt) txt.textContent = labelText;
+        if (badge && state === 'ready') {
+          const pretty = this.device === 'wasm' ? 'WEB CPU' : 'WEBGPU';
+          badge.textContent = `Loaded (${pretty})`;
+          badge.className =
+            'inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200';
+        }
+      }
+
+      async ensureInitialized(onProgress) {
+        if (this.model && this.processor && this.loadedDevice === this.device) {
+          return { processor: this.processor, model: this.model };
+        }
+        if (this.loadingPromise) return this.loadingPromise;
+
+        this.loadingPromise = (async () => {
+          let activeDevice = this.device;
+
+          // Verify WebGPU availability if user toggled to WebGPU; fallback cleanly to Web CPU
+          if (activeDevice === 'webgpu') {
+            let gpuOk = false;
+            if (typeof navigator !== 'undefined' && 'gpu' in navigator) {
+              try {
+                const adapter = await navigator.gpu.requestAdapter();
+                gpuOk = !!adapter;
+              } catch (_) {}
+            }
+            if (!gpuOk) {
+              activeDevice = 'wasm';
+              this.device = 'wasm';
+            }
+          }
+
+          const prettyDevice = activeDevice === 'wasm' ? 'Web CPU' : 'WebGPU';
+          this.updateUiStatus('loading', `Loading SmolVLM (${prettyDevice})...`);
+          if (onProgress) {
+            onProgress(12, `Downloading SmolVLM-256M (${prettyDevice})...`);
+          }
+
+          const progressCb = (info) => {
+            if (onProgress && info && typeof info.progress === 'number') {
+              const pct = Math.min(35, 12 + Math.round(info.progress * 0.23));
+              onProgress(pct, `Vision VLM (${prettyDevice}): ${info.file || 'loading weights'} (${Math.round(info.progress)}%)...`);
+            }
+          };
+
+          if (!this.processor) {
+            this.processor = await AutoProcessor.from_pretrained(this.modelId, {
+              progress_callback: progressCb,
+            });
+          }
+
+          const model = await AutoModelForVision2Seq.from_pretrained(this.modelId, {
+            dtype: 'q4',
+            device: activeDevice,
+            progress_callback: progressCb,
+          });
+
+          this.model = model;
+          this.loadedDevice = activeDevice;
+          this.updateUiStatus('ready', `Ready (${prettyDevice})`);
+          return { processor: this.processor, model: this.model };
+        })();
+
+        try {
+          return await this.loadingPromise;
+        } catch (err) {
+          this.loadingPromise = null;
+          this.updateUiStatus('idle', 'Load Failed (Retry)');
+          throw err;
+        }
+      }
+
+      async recognizeCanvas(canvas, onTokenProgress) {
+        const { processor, model } = await this.ensureInitialized(onTokenProgress);
+        const image = await RawImage.fromCanvas(canvas);
+
+        const messages = [
+          {
+            role: 'user',
+            content: [
+              { type: 'image' },
+              {
+                type: 'text',
+                text: 'Extract all visible text from this image accurately as clean Markdown. Preserve headings, lists, tables, and exact wording without adding commentary.',
+              },
+            ],
+          },
+        ];
+
+        const prompt = processor.apply_chat_template(messages, { add_generation_prompt: true });
+        const inputs = await processor(image, prompt, { do_resize: true });
+
+        const generatedIds = await model.generate({
+          ...inputs,
+          max_new_tokens: 1024,
+          do_sample: false,
+        });
+
+        const inputLen = inputs.input_ids.dims.at(-1);
+        const trimmedIds = generatedIds.slice(null, [inputLen, null]);
+        const decoded = processor.batch_decode(trimmedIds, { skip_special_tokens: true });
+        return (decoded[0] || '').trim();
+      }
+    }
+
+    /**
+     * PandocWasiEngine
+     */
+    class PandocWasiEngine {
+      constructor() {
+        this.wasmModule = null;
+        this.loadingPromise = null;
+        this.lastLoadSource = 'network';
+        this.wasmUrls = [
+          'https://cdn.jsdelivr.net/npm/pandoc-wasm/src/pandoc.wasm',
+          'https://cdn.jsdelivr.net/npm/pandoc-wasm/dist/pandoc.wasm',
+          'https://unpkg.com/pandoc-wasm/src/pandoc.wasm',
+        ];
+      }
+
+      updateUiStatus(state, labelText) {
+        const dot = document.getElementById('statusPandocDot');
+        const txt = document.getElementById('statusPandocText');
+        const docDot = document.getElementById('pandocDotDocx');
+        const texDot = document.getElementById('pandocDotTex');
+
+        const colorClass =
+          state === 'ready'
+            ? 'bg-emerald-500'
+            : state === 'loading'
+            ? 'bg-indigo-500 animate-pulse'
+            : 'bg-amber-400';
+
+        [dot, docDot, texDot].forEach((el) => {
+          if (el) el.className = `w-1.5 h-1.5 rounded-full ${colorClass}`;
+        });
+        if (txt) txt.textContent = labelText;
+      }
+
+      async ensureInitialized(onProgress) {
+        if (this.wasmModule) return this.wasmModule;
+        if (this.loadingPromise) return this.loadingPromise;
+
+        this.loadingPromise = (async () => {
+          const cached = await cacheDB.get('wasm_binaries', 'pandoc-wasm');
+          if (cached && cached.buffer && cached.buffer.byteLength > 0) {
+            this.lastLoadSource = 'IndexedDB';
+            this.updateUiStatus('loading', 'Compiling from IDB...');
+            if (onProgress) onProgress(85, 'Loaded pandoc.wasm from IndexedDB...');
+            this.wasmModule = await WebAssembly.compile(cached.buffer);
+            this.updateUiStatus('ready', 'Ready (IDB)');
+            return this.wasmModule;
+          }
+
+          this.updateUiStatus('loading', 'Downloading pandoc.wasm...');
+          let lastError = null;
+
+          for (const url of this.wasmUrls) {
+            try {
+              const response = await window.nativeFetch(url, { mode: 'cors' });
+              if (!response.ok) throw new Error(`HTTP ${response.status} from ${url}`);
+
+              const contentLength = Number(response.headers.get('content-length') || 0);
+              const reader = response.body?.getReader();
+              let bytes;
+
+              if (reader) {
+                const chunks = [];
+                let received = 0;
+                while (true) {
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  chunks.push(value);
+                  received += value.length;
+
+                  const mbLoaded = (received / (1024 * 1024)).toFixed(1);
+                  const mbTotal = contentLength
+                    ? (contentLength / (1024 * 1024)).toFixed(1)
+                    : '~55.0';
+                  const pct = contentLength
+                    ? Math.min(90, Math.round((received / contentLength) * 90))
+                    : 50;
+
+                  this.updateUiStatus('loading', `(${mbLoaded}/${mbTotal} MB)`);
+                  if (onProgress) {
+                    onProgress(pct, `Downloading pandoc.wasm (${mbLoaded} / ${mbTotal} MB)...`);
+                  }
+                }
+                bytes = new Uint8Array(received);
+                let offset = 0;
+                for (const c of chunks) {
+                  bytes.set(c, offset);
+                  offset += c.length;
+                }
+              } else {
+                bytes = new Uint8Array(await response.arrayBuffer());
+              }
+
+              await cacheDB.put('wasm_binaries', {
+                key: 'pandoc-wasm',
+                label: 'Pandoc WASM Binary',
+                url,
+                contentType: 'application/wasm',
+                buffer: bytes.buffer,
+                byteSize: bytes.byteLength,
+                version: 'pandoc-wasm',
+                cachedAt: Date.now(),
+              });
+
+              if (onProgress) onProgress(95, 'Compiling Pandoc WebAssembly.Module...');
+              this.wasmModule = await WebAssembly.compile(bytes);
+              this.lastLoadSource = 'network';
+              this.updateUiStatus('ready', 'Ready (IDB)');
+              return this.wasmModule;
+            } catch (err) {
+              lastError = err;
+            }
+          }
+
+          this.updateUiStatus('fallback', 'JS Fallback');
+          throw lastError || new Error('Unable to fetch pandoc.wasm');
+        })();
+
+        try {
+          return await this.loadingPromise;
+        } catch (err) {
+          this.loadingPromise = null;
+          throw err;
+        }
+      }
+
+      async runPandoc(cliArgs, inputMarkdown, outputFilename, onProgress) {
+        const mod = await this.ensureInitialized(onProgress);
+        if (onProgress) onProgress(98, `Running Pandoc WASI (${outputFilename})...`);
+
+        const inputBytes = new TextEncoder().encode(inputMarkdown);
+        const rootDir = new PreopenDirectory('.', new Map([['input.md', new File(inputBytes)]]));
+
+        let stderrLogs = '';
+        const fds = [
+          new OpenFile(new File(new Uint8Array())),
+          ConsoleStdout.lineBuffered((line) => console.debug('[pandoc]', line)),
+          ConsoleStdout.lineBuffered((line) => {
+            stderrLogs += line + '\n';
+          }),
+          rootDir,
+        ];
+
+        const wasi = new WASI(['pandoc.wasm', '+RTS', '-H64m', '-RTS', ...cliArgs], [], fds, {
+          debug: false,
+        });
+
+        const instance = await WebAssembly.instantiate(mod, {
+          wasi_snapshot_preview1: wasi.wasiImport,
+        });
+
+        try {
+          wasi.start(instance);
+        } catch (exitErr) {
+          if (exitErr && typeof exitErr.code === 'number' && exitErr.code !== 0) {
+            throw new Error(`Pandoc exited with code ${exitErr.code}: ${stderrLogs}`);
+          }
+        }
+
+        const outEntry = rootDir.dir.contents.get(outputFilename);
+        if (!outEntry || !outEntry.data || outEntry.data.byteLength === 0) {
+          throw new Error(`Pandoc produced empty output for ${outputFilename}. ${stderrLogs}`);
+        }
+        return new Uint8Array(outEntry.data);
+      }
+
+      async markdownToDocx(markdown, onProgress) {
+        try {
+          const bytes = await this.runPandoc(
+            ['-f', 'markdown', '-t', 'docx', '-o', 'output.docx', 'input.md'],
+            markdown,
+            'output.docx',
+            onProgress
+          );
+          return { bytes, source: this.lastLoadSource };
+        } catch (_) {
+          return { bytes: buildFallbackDocxUint8Array(markdown), source: 'JS Fallback' };
+        }
+      }
+
+      async markdownToLatex(markdown, onProgress) {
+        try {
+          const bytes = await this.runPandoc(
+            ['-f', 'markdown', '-t', 'latex', '-s', '-o', 'output.tex', 'input.md'],
+            markdown,
+            'output.tex',
+            onProgress
+          );
+          return { latex: new TextDecoder().decode(bytes), source: this.lastLoadSource };
+        } catch (_) {
+          return { latex: fallbackMarkdownToLatex(markdown), source: 'JS Fallback' };
+        }
+      }
+
+      async markdownToTypst(markdown, onProgress) {
+        try {
+          const bytes = await this.runPandoc(
+            ['-f', 'markdown', '-t', 'typst', '-o', 'output.typ', 'input.md'],
+            markdown,
+            'output.typ',
+            onProgress
+          );
+          return {
+            typst: new TextDecoder().decode(bytes),
+            engine: `Pandoc WASM (${this.lastLoadSource})`,
+          };
+        } catch (_) {
+          return {
+            typst: fallbackMarkdownToTypst(markdown),
+            engine: 'Client-Side Typst Transpiler',
+          };
+        }
+      }
+    }
+
+    /**
+     * TypstWasmEngine
+     */
+    class TypstWasmEngine {
+      constructor() {
+        this.$typst = null;
+        this.initialized = false;
+        this.initPromise = null;
+      }
+
+      updateUiStatus(state, labelText) {
+        const dot = document.getElementById('statusTypstDot');
+        const txt = document.getElementById('statusTypstText');
+        const colorClass =
+          state === 'ready'
+            ? 'bg-emerald-500'
+            : state === 'loading'
+            ? 'bg-indigo-500 animate-pulse'
+            : 'bg-amber-400';
+
+        if (dot) dot.className = `w-2 h-2 rounded-full ${colorClass}`;
+        if (txt) txt.textContent = labelText;
+      }
+
+      async ensureInitialized(onProgress) {
+        if (this.initialized && this.$typst) return this.$typst;
+        if (this.initPromise) return this.initPromise;
+
+        this.initPromise = (async () => {
+          this.updateUiStatus('loading', 'Loading typst.ts...');
+          if (onProgress) onProgress(45, 'Loading @myriaddreamin/typst.ts@0.7.0...');
+
+          const mod = await import(
+            'https://cdn.jsdelivr.net/npm/@myriaddreamin/typst.ts@0.7.0/dist/esm/contrib/all-in-one-lite.bundle.js'
+          );
+
+          const $typst = mod.$typst;
+          if (!$typst) throw new Error('$typst export not found');
+
+          if (onProgress) onProgress(70, 'Initializing Typst WASM compiler...');
+          this.updateUiStatus('loading', 'Initializing WASM...');
+
+          $typst.setCompilerInitOptions({
+            getModule: () =>
+              'https://cdn.jsdelivr.net/npm/@myriaddreamin/typst-ts-web-compiler@0.7.0/pkg/typst_ts_web_compiler_bg.wasm',
+          });
+
+          $typst.setRendererInitOptions({
+            getModule: () =>
+              'https://cdn.jsdelivr.net/npm/@myriaddreamin/typst-ts-renderer@0.7.0/pkg/typst_ts_renderer_bg.wasm',
+          });
+
+          this.$typst = $typst;
+          this.initialized = true;
+          this.updateUiStatus('ready', 'Ready (IDB)');
+          return $typst;
+        })();
+
+        try {
+          return await this.initPromise;
+        } catch (err) {
+          this.initPromise = null;
+          this.updateUiStatus('fallback', 'Unavailable');
+          throw err;
+        }
+      }
+
+      wrapWithDocumentPreamble(typstBody, docTitle = 'Converted Document') {
+        const safeTitle = docTitle.replace(/"/g, '\\"');
+        return `#set document(title: "${safeTitle}")
+#set page(paper: "a4", margin: (x: 2cm, y: 2cm), numbering: "1 / 1")
+#set text(
+  font: ("Linux Libertine", "New Computer Modern", "Noto Sans", "Noto Sans Devanagari", "Noto Sans CJK SC", "Noto Sans Arabic", "DejaVu Sans"),
+  size: 10.5pt,
+  fallback: true,
+)
+#set par(justify: false, leading: 0.65em)
+#show heading.where(level: 1): set text(size: 18pt, weight: "bold")
+#show heading.where(level: 2): set text(size: 14pt, weight: "bold")
+#show heading.where(level: 3): set text(size: 12pt, weight: "bold")
+
+${typstBody}
+`;
+      }
+
+      async compileToPdf(typstBody, docTitle, onProgress) {
+        const $typst = await this.ensureInitialized(onProgress);
+        const mainContent = this.wrapWithDocumentPreamble(typstBody, docTitle);
+
+        if (onProgress) onProgress(88, 'Typesetting vector PDF via Typst WASM...');
+        const pdfBytes = await $typst.pdf({ mainContent });
+        if (!pdfBytes || pdfBytes.byteLength === 0) {
+          throw new Error('Typst compiler returned an empty PDF.');
+        }
+        return {
+          pdfBytes: new Uint8Array(pdfBytes),
+          fullTypstSource: mainContent,
+        };
+      }
+    }
+
+    function fallbackMarkdownToTypst(md) {
+      return md
+        .split(/\r?\n/)
+        .map((line) => {
+          const h = line.match(/^(#{1,6})\s+(.*)$/);
+          if (h) return `${'='.repeat(h[1].length)} ${h[2]}`;
+          return line;
+        })
+        .join('\n');
+    }
+
+    function fallbackMarkdownToLatex(md) {
+      const escaped = md.replace(/\\/g, '\\textbackslash{}').replace(/([&%$#_{}])/g, '\\$1');
+      return `\\documentclass[11pt,a4paper]{article}\n\\usepackage[utf8]{inputenc}\n\\begin{document}\n${escaped}\n\\end{document}\n`;
+    }
+
+    function buildFallbackDocxUint8Array(markdown) {
+      const xmlEscape = (s) =>
+        s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const paragraphs = markdown
+        .split(/\r?\n/)
+        .map((line) => `<w:p><w:r><w:t xml:space="preserve">${xmlEscape(line)}</w:t></w:r></w:p>`)
+        .join('');
+      const contentTypes = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>`;
+      const rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`;
+      const docXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${paragraphs}</w:body></w:document>`;
+      const encoder = new TextEncoder();
+      const files = [
+        { name: '[Content_Types].xml', content: contentTypes },
+        { name: '_rels/.rels', content: rels },
+        { name: 'word/document.xml', content: docXml },
+      ];
+      const crcTable = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        let c = i;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        crcTable[i] = c;
+      }
+      const crc32 = (buf) => {
+        let crc = 0xffffffff;
+        for (let i = 0; i < buf.length; i++) crc = crcTable[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+        return (crc ^ 0xffffffff) >>> 0;
+      };
+      const parts = [];
+      const centralDir = [];
+      let offset = 0;
+      for (const f of files) {
+        const nameBytes = encoder.encode(f.name);
+        const dataBytes = encoder.encode(f.content);
+        const crc = crc32(dataBytes);
+        const lh = new Uint8Array(30 + nameBytes.length);
+        const lv = new DataView(lh.buffer);
+        lv.setUint32(0, 0x04034b50, true);
+        lv.setUint16(4, 20, true);
+        lv.setUint32(14, crc, true);
+        lv.setUint32(18, dataBytes.length, true);
+        lv.setUint32(22, dataBytes.length, true);
+        lv.setUint16(26, nameBytes.length, true);
+        lh.set(nameBytes, 30);
+        parts.push(lh, dataBytes);
+
+        const cd = new Uint8Array(46 + nameBytes.length);
+        const cv = new DataView(cd.buffer);
+        cv.setUint32(0, 0x02014b50, true);
+        cv.setUint16(4, 20, true);
+        cv.setUint16(6, 20, true);
+        cv.setUint32(16, crc, true);
+        cv.setUint32(20, dataBytes.length, true);
+        cv.setUint32(24, dataBytes.length, true);
+        cv.setUint16(28, nameBytes.length, true);
+        cv.setUint32(42, offset, true);
+        cd.set(nameBytes, 46);
+        centralDir.push(cd);
+        offset += lh.length + dataBytes.length;
+      }
+      const cdSize = centralDir.reduce((s, b) => s + b.length, 0);
+      const eocd = new Uint8Array(22);
+      const ev = new DataView(eocd.buffer);
+      ev.setUint32(0, 0x06054b50, true);
+      ev.setUint16(8, files.length, true);
+      ev.setUint16(10, files.length, true);
+      ev.setUint32(12, cdSize, true);
+      ev.setUint32(16, offset, true);
+      const out = new Uint8Array(offset + cdSize + 22);
+      let pos = 0;
+      for (const p of [...parts, ...centralDir, eocd]) {
+        out.set(p, pos);
+        pos += p.length;
+      }
+      return out;
+    }
+
+    /**
+     * Studio State & Engines
+     */
+    const SUPPORTED_LANGUAGES = [
+      { code: 'eng', name: 'English' },
+      { code: 'hin', name: 'Hindi' },
+      { code: 'spa', name: 'Spanish' },
+      { code: 'fra', name: 'French' },
+      { code: 'deu', name: 'German' },
+      { code: 'ita', name: 'Italian' },
+      { code: 'por', name: 'Portuguese' },
+      { code: 'ara', name: 'Arabic' },
+      { code: 'chi_sim', name: 'Chinese (Simp)' },
+      { code: 'jpn', name: 'Japanese' },
+      { code: 'kor', name: 'Korean' },
+      { code: 'rus', name: 'Russian' },
+    ];
+
+    const MIXED_LANGUAGE_PRESETS = [
+      { label: 'English + Hindi', langs: ['eng', 'hin'] },
+      { label: 'English Only', langs: ['eng'] },
+      { label: 'English + Spanish', langs: ['eng', 'spa'] },
+      { label: 'European Mix', langs: ['eng', 'fra', 'deu'] },
+    ];
+
+    const visionEngine = new VisionVlmOcrEngine();
+    const pandocEngine = new PandocWasiEngine();
+    const typstEngine = new TypstWasmEngine();
+
+    const state = {
+      ocrEngine: 'vlm', // 'vlm' (default) | 'tesseract' (optional toggle)
+      vlmBackend: 'wasm', // 'wasm' (Web CPU default) | 'webgpu' (optional toggle)
+      baseFileName: 'document',
+      selectedLangs: ['eng', 'hin'],
+      isOcrRunning: false,
+      cancelOcrRequested: false,
+      activeWorker: null,
+      items: [],
+      lastGeneratedTypst: '',
+    };
+
+    function getGlobalLangCombo() {
+      return state.selectedLangs.length ? state.selectedLangs.join('+') : 'eng';
+    }
+
+    const els = {
+      engineVlmBtn: document.getElementById('engineVlmBtn'),
+      engineTesseractBtn: document.getElementById('engineTesseractBtn'),
+      vlmBackendGroup: document.getElementById('vlmBackendGroup'),
+      backendCpuBtn: document.getElementById('backendCpuBtn'),
+      backendGpuBtn: document.getElementById('backendGpuBtn'),
+      openCacheModalBtn: document.getElementById('openCacheModalBtn'),
+      idbHeaderDot: document.getElementById('idbHeaderDot'),
+      idbHeaderSize: document.getElementById('idbHeaderSize'),
+      langPickerTrigger: document.getElementById('langPickerTrigger'),
+      activeLangComboBadge: document.getElementById('activeLangComboBadge'),
+      langPickerPopover: document.getElementById('langPickerPopover'),
+      closeLangPopoverBtn: document.getElementById('closeLangPopoverBtn'),
+      langPresetsGrid: document.getElementById('langPresetsGrid'),
+      langChipsGrid: document.getElementById('langChipsGrid'),
+      selectedLangCountLabel: document.getElementById('selectedLangCountLabel'),
+      popoverComboPreview: document.getElementById('popoverComboPreview'),
+      applyLangToAllPagesBtn: document.getElementById('applyLangToAllPagesBtn'),
+      reOcrAllPagesBtn: document.getElementById('reOcrAllPagesBtn'),
+      sampleDocBtn: document.getElementById('sampleDocBtn'),
+      mediaFileInput: document.getElementById('mediaFileInput'),
+      exportMdBtn: document.getElementById('exportMdBtn'),
+      exportDocxBtn: document.getElementById('exportDocxBtn'),
+      exportTexBtn: document.getElementById('exportTexBtn'),
+      exportPdfBtn: document.getElementById('exportPdfBtn'),
+      viewTypstBtn: document.getElementById('viewTypstBtn'),
+      taskProgressBox: document.getElementById('taskProgressBox'),
+      taskProgressLabel: document.getElementById('taskProgressLabel'),
+      taskProgressFill: document.getElementById('taskProgressFill'),
+      taskProgressPct: document.getElementById('taskProgressPct'),
+      cancelOcrBtn: document.getElementById('cancelOcrBtn'),
+      pagesSidebar: document.getElementById('pagesSidebar'),
+      collapseSidebarBtn: document.getElementById('collapseSidebarBtn'),
+      expandSidebarBtn: document.getElementById('expandSidebarBtn'),
+      sidebarDropZone: document.getElementById('sidebarDropZone'),
+      appendModeCheckbox: document.getElementById('appendModeCheckbox'),
+      addMoreImagesBtn: document.getElementById('addMoreImagesBtn'),
+      clearItemsBtn: document.getElementById('clearItemsBtn'),
+      pageCountPill: document.getElementById('pageCountPill'),
+      pageThumbnailsList: document.getElementById('pageThumbnailsList'),
+      noPagesPlaceholder: document.getElementById('noPagesPlaceholder'),
+      workspaceGrid: document.getElementById('workspaceGrid'),
+      editorPane: document.getElementById('editorPane'),
+      previewPane: document.getElementById('previewPane'),
+      activeDocName: document.getElementById('activeDocName'),
+      markdownEditor: document.getElementById('markdownEditor'),
+      markdownPreview: document.getElementById('markdownPreview'),
+      copyMarkdownBtn: document.getElementById('copyMarkdownBtn'),
+      statLines: document.getElementById('statLines'),
+      statWords: document.getElementById('statWords'),
+      statChars: document.getElementById('statChars'),
+      ocrConfidenceLabel: document.getElementById('ocrConfidenceLabel'),
+      dragOverlay: document.getElementById('dragOverlay'),
+      pageInspectModal: document.getElementById('pageInspectModal'),
+      inspectModalTitle: document.getElementById('inspectModalTitle'),
+      inspectModalMeta: document.getElementById('inspectModalMeta'),
+      inspectModalImg: document.getElementById('inspectModalImg'),
+      closeInspectModalBtn: document.getElementById('closeInspectModalBtn'),
+      typstSourceModal: document.getElementById('typstSourceModal'),
+      typstModalMeta: document.getElementById('typstModalMeta'),
+      typstSourceCode: document.getElementById('typstSourceCode'),
+      downloadTypstFileBtn: document.getElementById('downloadTypstFileBtn'),
+      closeTypstModalBtn: document.getElementById('closeTypstModalBtn'),
+      cacheManagerModal: document.getElementById('cacheManagerModal'),
+      closeCacheModalBtn: document.getElementById('closeCacheModalBtn'),
+      modalTotalCacheSize: document.getElementById('modalTotalCacheSize'),
+      modalCacheItemCount: document.getElementById('modalCacheItemCount'),
+      precacheAllBtn: document.getElementById('precacheAllBtn'),
+      clearCacheBtn: document.getElementById('clearCacheBtn'),
+      cacheCardPandocBadge: document.getElementById('cacheCardPandocBadge'),
+      cacheCardPandocMeta: document.getElementById('cacheCardPandocMeta'),
+      cacheCardTypstBadge: document.getElementById('cacheCardTypstBadge'),
+      cacheCardTypstMeta: document.getElementById('cacheCardTypstMeta'),
+      cacheCardOcrBadge: document.getElementById('cacheCardOcrBadge'),
+      cacheCardOcrMeta: document.getElementById('cacheCardOcrMeta'),
+      cacheCardOcrFiles: document.getElementById('cacheCardOcrFiles'),
+      cacheEntriesList: document.getElementById('cacheEntriesList'),
+      toast: document.getElementById('toast'),
+      toastBadge: document.getElementById('toastBadge'),
+      toastText: document.getElementById('toastText'),
+    };
+
+    let toastTimer = null;
+    function showToast(message, type = 'success') {
+      els.toastText.textContent = message;
+      els.toastBadge.className =
+        type === 'error'
+          ? 'w-2.5 h-2.5 rounded-full bg-rose-500 shrink-0'
+          : type === 'info'
+          ? 'w-2.5 h-2.5 rounded-full bg-indigo-400 shrink-0'
+          : 'w-2.5 h-2.5 rounded-full bg-emerald-400 shrink-0';
+
+      els.toast.classList.remove('translate-y-20', 'opacity-0');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => {
+        els.toast.classList.add('translate-y-20', 'opacity-0');
+      }, 3400);
+    }
+
+    function showProgress(pct, label, showCancel = false) {
+      els.taskProgressBox.classList.remove('hidden');
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      els.taskProgressFill.style.width = `${clamped}%`;
+      els.taskProgressPct.textContent = `${clamped}%`;
+      els.taskProgressLabel.textContent = label;
+      if (showCancel) {
+        els.cancelOcrBtn.classList.remove('hidden');
+      } else {
+        els.cancelOcrBtn.classList.add('hidden');
+      }
+    }
+
+    function hideProgress(delayMs = 1800) {
+      setTimeout(() => {
+        els.taskProgressBox.classList.add('hidden');
+        els.cancelOcrBtn.classList.add('hidden');
+      }, delayMs);
+    }
+
+    function triggerBlobDownload(blob, filename) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    }
+
+    function syncEngineToggleUi() {
+      const isVlm = state.ocrEngine === 'vlm';
+      els.engineVlmBtn.className = isVlm
+        ? 'engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-600 text-white shadow-2xs transition cursor-pointer'
+        : 'engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-medium text-indigo-900 hover:bg-white/80 transition cursor-pointer';
+
+      els.engineTesseractBtn.className = !isVlm
+        ? 'engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-600 text-white shadow-2xs transition cursor-pointer'
+        : 'engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-medium text-indigo-900 hover:bg-white/80 transition cursor-pointer';
+
+      // Show Web CPU / WebGPU backend toggle when Vision VLM is selected
+      els.vlmBackendGroup.style.display = isVlm ? 'inline-flex' : 'none';
+
+      const isCpu = state.vlmBackend === 'wasm';
+      els.backendCpuBtn.className = isCpu
+        ? 'px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white shadow-2xs transition cursor-pointer'
+        : 'px-2.5 py-1 rounded-lg text-xs font-medium text-emerald-900 hover:bg-white/80 transition cursor-pointer';
+
+      els.backendGpuBtn.className = !isCpu
+        ? 'px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white shadow-2xs transition cursor-pointer'
+        : 'px-2.5 py-1 rounded-lg text-xs font-medium text-emerald-900 hover:bg-white/80 transition cursor-pointer';
+    }
+
+    async function refreshCacheUi() {
+      const summary = await cacheDB.getSummary();
+      const totalMB = formatMB(summary.totalBytes);
+      const totalCount = summary.wasmItems.length + summary.ocrItems.length;
+
+      els.idbHeaderSize.textContent = totalMB;
+      els.idbHeaderDot.className =
+        totalCount > 0 ? 'w-2 h-2 rounded-full bg-emerald-500' : 'w-2 h-2 rounded-full bg-amber-400';
+
+      els.modalTotalCacheSize.textContent = totalMB;
+      els.modalCacheItemCount.textContent = `(${totalCount} cached ${totalCount === 1 ? 'asset' : 'assets'})`;
+
+      const pandocRec = summary.wasmItems.find((i) => i.key === 'pandoc-wasm');
+      if (pandocRec) {
+        pandocEngine.updateUiStatus('ready', `IDB (${formatMB(pandocRec.byteSize)})`);
+        els.cacheCardPandocBadge.textContent = 'Cached in IDB';
+        els.cacheCardPandocBadge.className =
+          'inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200';
+        els.cacheCardPandocMeta.textContent = formatMB(pandocRec.byteSize);
+      } else {
+        if (!pandocEngine.wasmModule) pandocEngine.updateUiStatus('idle', 'Not Cached');
+        els.cacheCardPandocBadge.textContent = 'Not Cached';
+        els.cacheCardPandocBadge.className =
+          'inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200';
+      }
+
+      const typstRec = summary.wasmItems.find((i) => i.key === 'typst-compiler-wasm');
+      if (typstRec) {
+        typstEngine.updateUiStatus('ready', `IDB (${formatMB(typstRec.byteSize)})`);
+        els.cacheCardTypstBadge.textContent = 'Cached in IDB';
+        els.cacheCardTypstBadge.className =
+          'inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200';
+        els.cacheCardTypstMeta.textContent = formatMB(typstRec.byteSize);
+      } else {
+        if (!typstEngine.initialized) typstEngine.updateUiStatus('idle', 'Not Cached');
+        els.cacheCardTypstBadge.textContent = 'Not Cached';
+        els.cacheCardTypstBadge.className =
+          'inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200';
+      }
+
+      if (summary.ocrItems.length > 0) {
+        els.cacheCardOcrBadge.textContent = `${summary.ocrItems.length} File${summary.ocrItems.length === 1 ? '' : 's'}`;
+        els.cacheCardOcrBadge.className =
+          'inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200';
+        els.cacheCardOcrMeta.textContent = formatMB(summary.ocrBytes);
+        els.cacheCardOcrFiles.textContent = summary.ocrItems.map((i) => i.label).join(', ');
+      } else {
+        els.cacheCardOcrBadge.textContent = 'Not Cached';
+        els.cacheCardOcrBadge.className =
+          'inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200';
+        els.cacheCardOcrMeta.textContent = '0.0 MB';
+      }
+
+      const allRecords = [...summary.wasmItems, ...summary.ocrItems];
+      if (!allRecords.length) {
+        els.cacheEntriesList.innerHTML =
+          '<div class="p-3 text-center text-slate-400">No IDB entries yet. Vision VLM weights cache in browser storage automatically on first run.</div>';
+      } else {
+        els.cacheEntriesList.innerHTML = allRecords
+          .map((rec) => {
+            const storeName = rec.key.startsWith('ocr:') ? 'ocr_models' : 'wasm_binaries';
+            return `
+              <div class="px-3 py-2 flex items-center justify-between gap-2 bg-white">
+                <div class="min-w-0">
+                  <p class="font-semibold text-slate-800 truncate">${rec.label || rec.key}</p>
+                  <p class="text-[10px] font-mono text-slate-400 truncate">${rec.key}</p>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                  <span class="font-mono font-semibold text-slate-700">${formatMB(rec.byteSize || 0)}</span>
+                  <button type="button" data-del-store="${storeName}" data-del-key="${rec.key}" class="del-cache-entry-btn p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition" title="Remove cached item">✕</button>
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+
+        els.cacheEntriesList.querySelectorAll('.del-cache-entry-btn').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            await cacheDB.delete(btn.dataset.delStore, btn.dataset.delKey);
+            await refreshCacheUi();
+          });
+        });
+      }
+    }
+
+    cacheDB.onTelemetry((evt) => {
+      if (evt.type === 'updated' || evt.type === 'cleared') refreshCacheUi();
+    });
+
+    function renderLanguagePickerUi() {
+      const combo = getGlobalLangCombo();
+      els.activeLangComboBadge.textContent = combo;
+      els.popoverComboPreview.textContent = combo;
+      els.selectedLangCountLabel.textContent = `${state.selectedLangs.length} selected`;
+
+      els.langPresetsGrid.innerHTML = '';
+      MIXED_LANGUAGE_PRESETS.forEach((preset) => {
+        const isExact =
+          preset.langs.length === state.selectedLangs.length &&
+          preset.langs.every((l) => state.selectedLangs.includes(l));
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = isExact
+          ? 'px-2 py-1 rounded-lg text-[11px] font-semibold bg-indigo-600 text-white shadow-2xs transition'
+          : 'px-2 py-1 rounded-lg text-[11px] font-medium bg-slate-100 text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 border border-slate-200 transition';
+        btn.textContent = preset.label;
+        btn.addEventListener('click', () => {
+          state.selectedLangs = [...preset.langs];
+          renderLanguagePickerUi();
+        });
+        els.langPresetsGrid.appendChild(btn);
+      });
+
+      els.langChipsGrid.innerHTML = '';
+      SUPPORTED_LANGUAGES.forEach((langObj) => {
+        const isChecked = state.selectedLangs.includes(langObj.code);
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = isChecked
+          ? 'flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg text-left bg-indigo-50 border border-indigo-400 text-indigo-900 shadow-2xs transition'
+          : 'flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg text-left bg-white border border-slate-200 text-slate-700 hover:border-slate-300 transition';
+        chip.innerHTML = `
+          <div class="min-w-0">
+            <p class="text-[11px] font-semibold truncate">${langObj.name}</p>
+            <p class="text-[9px] font-mono ${isChecked ? 'text-indigo-600' : 'text-slate-400'}">${langObj.code}</p>
+          </div>
+          <span class="w-3.5 h-3.5 rounded flex items-center justify-center text-[10px] font-bold shrink-0 ${
+            isChecked ? 'bg-indigo-600 text-white' : 'border border-slate-300 text-transparent'
+          }">✓</span>
+        `;
+        chip.addEventListener('click', () => {
+          if (isChecked) {
+            if (state.selectedLangs.length <= 1) {
+              showToast('At least one language must remain selected.', 'info');
+              return;
+            }
+            state.selectedLangs = state.selectedLangs.filter((c) => c !== langObj.code);
+          } else {
+            state.selectedLangs.push(langObj.code);
+          }
+          renderLanguagePickerUi();
+        });
+        els.langChipsGrid.appendChild(chip);
+      });
+    }
+
+    function syncPreviewAndStats() {
+      const md = els.markdownEditor.value;
+      const lines = md ? md.split(/\r?\n/).length : 0;
+      const words = md.trim() ? md.trim().split(/\s+/).length : 0;
+      const chars = md.length;
+
+      els.statLines.textContent = `${lines} ${lines === 1 ? 'line' : 'lines'}`;
+      els.statWords.textContent = `${words} ${words === 1 ? 'word' : 'words'}`;
+      els.statChars.textContent = `${chars} ${chars === 1 ? 'char' : 'chars'}`;
+
+      try {
+        const html = marked.parse(md || '*No Markdown content yet.*');
+        els.markdownPreview.innerHTML = DOMPurify.sanitize(html);
+        els.markdownPreview.querySelectorAll('p, li, h1, h2, h3, h4, blockquote, td, th').forEach((node) => {
+          node.setAttribute('dir', 'auto');
+        });
+      } catch (_) {
+        els.markdownPreview.textContent = md;
+      }
+    }
+
+    function reconstructMarkdownFromTesseract(ocrData, itemMeta, index, totalCount) {
+      const lines = ocrData?.lines || [];
+      const raw = lines.length
+        ? lines
+            .map((l) => (l.text || '').replace(/\s+/g, ' ').trim())
+            .filter(Boolean)
+            .join('\n\n')
+        : (ocrData?.text || '').trim();
+
+      const text = raw || `*(No readable text detected in ${itemMeta.title})*`;
+      if (totalCount > 1) {
+        return `<!-- ${itemMeta.title} [Tesseract: ${itemMeta.langCombo}] -->\n\n${text}`;
+      }
+      return text;
+    }
+
+    function rebuildCombinedMarkdownFromItems() {
+      const combinedMd = state.items
+        .filter((it) => it.status === 'done' && it.markdown)
+        .map((it) => it.markdown)
+        .join('\n\n---\n\n');
+
+      els.markdownEditor.value = combinedMd;
+      syncPreviewAndStats();
+
+      const doneItems = state.items.filter((it) => it.engineUsed);
+      if (doneItems.length) {
+        const last = doneItems[doneItems.length - 1];
+        els.ocrConfidenceLabel.textContent =
+          last.confidence != null
+            ? `Engine: ${last.engineUsed} (${Math.round(last.confidence)}%)`
+            : `Engine: ${last.engineUsed}`;
+        els.ocrConfidenceLabel.classList.remove('hidden');
+      }
+    }
+
+    function renderSidebarThumbnails() {
+      els.pageThumbnailsList.innerHTML = '';
+      els.pageCountPill.textContent = String(state.items.length);
+
+      if (!state.items.length) {
+        els.clearItemsBtn.classList.add('hidden');
+        els.pageThumbnailsList.appendChild(els.noPagesPlaceholder);
+        return;
+      }
+
+      els.clearItemsBtn.classList.remove('hidden');
+
+      state.items.forEach((item, idx) => {
+        const statusBadge =
+          item.status === 'done'
+            ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Done</span>`
+            : item.status === 'scanning'
+            ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 animate-pulse">OCR...</span>`
+            : `<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-500 border border-slate-200">Queued</span>`;
+
+        const engineTag =
+          item.engineUsed === 'Tesseract v5'
+            ? `<span class="px-1 py-0.2 rounded text-[9px] font-mono font-bold bg-amber-50 text-amber-800 border border-amber-200">TESS</span>`
+            : `<span class="px-1 py-0.2 rounded text-[9px] font-mono font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">VLM</span>`;
+
+        const defaultBadge =
+          state.ocrEngine === 'vlm'
+            ? state.vlmBackend === 'wasm'
+              ? 'VLM • CPU'
+              : 'VLM • GPU'
+            : item.langCombo;
+
+        const card = document.createElement('div');
+        card.className =
+          'group shrink-0 w-44 lg:w-full bg-slate-50/70 hover:bg-white border border-slate-200 hover:border-indigo-400 rounded-xl p-2 flex flex-col gap-1.5 text-left transition shadow-2xs';
+        card.innerHTML = `
+          <button type="button" class="inspect-thumb-btn w-full h-28 bg-white rounded-lg overflow-hidden flex items-center justify-center border border-slate-200 relative focus:outline-none">
+            <img src="${item.dataUrl}" alt="${item.title}" class="w-full h-full object-contain group-hover:scale-105 transition-transform" />
+            <span class="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-slate-900/75 text-white text-[10px] font-mono font-semibold">#${idx + 1}</span>
+            <span class="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-slate-800/85 text-white text-[9px] font-mono uppercase">${item.engineUsed || defaultBadge}</span>
+          </button>
+          <div class="w-full flex items-center justify-between gap-1">
+            <div class="flex items-center gap-1 min-w-0">
+              ${engineTag}
+              <span class="text-[11px] font-semibold text-slate-800 truncate">${item.title}</span>
+            </div>
+            ${statusBadge}
+          </div>
+          <div class="w-full flex items-center justify-between gap-1 pt-0.5">
+            <span class="text-[10px] font-mono text-slate-400">${item.dimensions}</span>
+            <button type="button" class="reocr-item-btn px-2 py-0.5 rounded-md text-[10px] font-semibold bg-indigo-50 text-indigo-700 hover:bg-indigo-600 hover:text-white border border-indigo-200 transition shrink-0">
+              Re-OCR
+            </button>
+          </div>
+        `;
+
+        card.querySelector('.inspect-thumb-btn').addEventListener('click', () => {
+          els.inspectModalTitle.textContent = `#${idx + 1} — ${item.title}`;
+          els.inspectModalMeta.textContent = `${item.kind.toUpperCase()} • ${item.dimensions}`;
+          els.inspectModalImg.src = item.dataUrl;
+          els.pageInspectModal.classList.remove('hidden');
+        });
+
+        card.querySelector('.reocr-item-btn').addEventListener('click', async () => {
+          await runOcrOnTargetItems([item]);
+        });
+
+        els.pageThumbnailsList.appendChild(card);
+      });
+    }
+
+    async function renderImageFileToCanvasItem(file, defaultLangCombo) {
+      const objectUrl = URL.createObjectURL(file);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const imageEl = new Image();
+          imageEl.onload = () => resolve(imageEl);
+          imageEl.onerror = () => reject(new Error(`Cannot decode image: ${file.name}`));
+          imageEl.src = objectUrl;
+        });
+
+        const naturalW = img.naturalWidth || img.width;
+        const naturalH = img.naturalHeight || img.height;
+        const scale = naturalW < 1000 ? 1.5 : 1.0;
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.round(naturalW * scale);
+        canvas.height = Math.round(naturalH * scale);
+
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+        return {
+          id: crypto.randomUUID(),
+          kind: 'image',
+          title: file.name,
+          dimensions: `${naturalW}×${naturalH}px`,
+          dataUrl: canvas.toDataURL('image/png'),
+          canvas,
+          status: 'pending',
+          langCombo: defaultLangCombo,
+          markdown: '',
+          confidence: null,
+          engineUsed: null,
+        };
+      } finally {
+        URL.revokeObjectURL(objectUrl);
+      }
+    }
+
+    async function renderPdfFileToCanvasItems(file, defaultLangCombo, onRenderProgress) {
+      const arrayBuffer = await file.arrayBuffer();
+      const pdfDoc = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      const totalPages = pdfDoc.numPages;
+      const pdfItems = [];
+
+      for (let p = 1; p <= totalPages; p++) {
+        if (state.cancelOcrRequested) break;
+        if (onRenderProgress) onRenderProgress(p, totalPages);
+
+        const page = await pdfDoc.getPage(p);
+        const viewport = page.getViewport({ scale: 1.75 });
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvasContext: ctx, viewport }).promise;
+
+        pdfItems.push({
+          id: crypto.randomUUID(),
+          kind: 'pdf',
+          title: totalPages > 1 ? `${file.name} (p.${p})` : file.name,
+          dimensions: `${Math.round(viewport.width)}×${Math.round(viewport.height)}px`,
+          dataUrl: canvas.toDataURL('image/png'),
+          canvas,
+          status: 'pending',
+          langCombo: defaultLangCombo,
+          markdown: '',
+          confidence: null,
+          engineUsed: null,
+        });
+      }
+      return pdfItems;
+    }
+
+    /**
+     * Run OCR using active engine ('vlm' default on Web CPU or 'tesseract' toggle)
+     */
+    async function runOcrOnTargetItems(targetItems) {
+      if (!targetItems || !targetItems.length) return;
+      if (state.isOcrRunning) {
+        showToast('An OCR batch is already running.', 'info');
+        return;
+      }
+
+      state.isOcrRunning = true;
+      state.cancelOcrRequested = false;
+      const totalCount = targetItems.length;
+
+      try {
+        if (state.ocrEngine === 'vlm') {
+          visionEngine.setDevice(state.vlmBackend);
+          await visionEngine.ensureInitialized((pct, msg) => showProgress(pct, msg, true));
+
+          for (let i = 0; i < totalCount; i++) {
+            if (state.cancelOcrRequested) throw new Error('OCR cancelled by user.');
+            const item = targetItems[i];
+            item.status = 'scanning';
+            renderSidebarThumbnails();
+
+            const prettyBackend = visionEngine.device === 'wasm' ? 'Web CPU' : 'WebGPU';
+            const pct = 35 + Math.round(((i + 0.5) / totalCount) * 62);
+            showProgress(pct, `Vision VLM (${prettyBackend}) scanning ${i + 1}/${totalCount}: ${item.title}...`, true);
+
+            const extracted = await visionEngine.recognizeCanvas(item.canvas);
+            item.status = 'done';
+            item.engineUsed = `SmolVLM-256M (${prettyBackend})`;
+            item.confidence = null;
+            item.markdown =
+              totalCount > 1 || state.items.length > 1
+                ? `<!-- ${item.title} [${item.engineUsed}] -->\n\n${extracted}`
+                : extracted;
+
+            renderSidebarThumbnails();
+            rebuildCombinedMarkdownFromItems();
+          }
+        } else {
+          const combo = getGlobalLangCombo();
+          const statusDot = document.getElementById('statusTesseractDot');
+          const statusText = document.getElementById('statusTesseractText');
+          statusDot.className = 'w-2 h-2 rounded-full bg-indigo-500 animate-pulse';
+          statusText.textContent = `Loading (${combo})...`;
+
+          const worker = await Tesseract.createWorker(combo, 1, {
+            logger: (m) => {
+              if (m.status === 'recognizing text' && typeof m.progress === 'number') {
+                showProgress(
+                  20 + m.progress * 75,
+                  `Tesseract [${combo}] recognizing (${Math.round(m.progress * 100)}%)...`,
+                  true
+                );
+              }
+            },
+          });
+          state.activeWorker = worker;
+          statusText.textContent = `Scanning (${combo})...`;
+
+          for (let i = 0; i < totalCount; i++) {
+            if (state.cancelOcrRequested) throw new Error('OCR cancelled by user.');
+            const item = targetItems[i];
+            item.langCombo = combo;
+            item.status = 'scanning';
+            renderSidebarThumbnails();
+
+            const res = await worker.recognize(item.canvas);
+            const globalIndex = state.items.indexOf(item);
+            item.status = 'done';
+            item.engineUsed = 'Tesseract v5';
+            item.confidence = res?.data?.confidence ?? 0;
+            item.markdown = reconstructMarkdownFromTesseract(
+              res.data,
+              item,
+              globalIndex,
+              state.items.length
+            );
+
+            renderSidebarThumbnails();
+            rebuildCombinedMarkdownFromItems();
+          }
+
+          await worker.terminate();
+          state.activeWorker = null;
+          statusDot.className = 'w-2 h-2 rounded-full bg-emerald-500';
+          statusText.textContent = 'Ready';
+        }
+
+        showProgress(100, `OCR complete (${totalCount} item${totalCount === 1 ? '' : 's'})!`, false);
+        showToast(`Extracted Markdown from ${totalCount} item${totalCount === 1 ? '' : 's'}!`);
+        hideProgress(2000);
+        await refreshCacheUi();
+      } catch (err) {
+        if (state.activeWorker) {
+          try {
+            await state.activeWorker.terminate();
+          } catch (_) {}
+          state.activeWorker = null;
+        }
+        console.error('OCR Error:', err);
+        showProgress(0, state.cancelOcrRequested ? 'OCR cancelled.' : `Error: ${err.message}`, false);
+        showToast(state.cancelOcrRequested ? 'OCR cancelled.' : `OCR failed: ${err.message}`, state.cancelOcrRequested ? 'info' : 'error');
+        hideProgress(2400);
+      } finally {
+        state.isOcrRunning = false;
+        state.cancelOcrRequested = false;
+      }
+    }
+
+    async function ingestFilesAndRunOcr(fileList) {
+      const files = Array.from(fileList || []).filter((f) => {
+        const name = f.name.toLowerCase();
+        return (
+          f.type === 'application/pdf' ||
+          f.type.startsWith('image/') ||
+          /\.(pdf|png|jpe?g|webp|bmp|gif|tiff?)$/.test(name)
+        );
+      });
+
+      if (!files.length) {
+        showToast('Please select valid PDF or image files.', 'error');
+        return;
+      }
+      if (state.isOcrRunning) {
+        showToast('An OCR batch is already running.', 'info');
+        return;
+      }
+
+      const shouldAppend = els.appendModeCheckbox.checked && state.items.length > 0;
+      if (!shouldAppend) {
+        state.items = [];
+        els.markdownEditor.value = '';
+        els.ocrConfidenceLabel.classList.add('hidden');
+      }
+
+      if (!shouldAppend || state.baseFileName === 'document') {
+        state.baseFileName = files[0].name.replace(/\.[^.]+$/, '') || 'document';
+        els.activeDocName.textContent = `${state.baseFileName}.md`;
+      }
+
+      const defaultLangCombo = getGlobalLangCombo();
+
+      try {
+        showProgress(5, `Preparing ${files.length} file${files.length === 1 ? '' : 's'}...`, false);
+        for (const file of files) {
+          const isPdf =
+            file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+          if (isPdf) {
+            const pdfItems = await renderPdfFileToCanvasItems(file, defaultLangCombo, (p, total) => {
+              showProgress(5 + (p / total) * 8, `Rendering PDF "${file.name}" page ${p}/${total}...`, false);
+            });
+            state.items.push(...pdfItems);
+          } else {
+            const imgItem = await renderImageFileToCanvasItem(file, defaultLangCombo);
+            state.items.push(imgItem);
+          }
+          renderSidebarThumbnails();
+        }
+
+        const pendingItems = state.items.filter((item) => item.status !== 'done');
+        await runOcrOnTargetItems(pendingItems);
+      } finally {
+        els.mediaFileInput.value = '';
+      }
+    }
+
+    async function loadAndScanSampleBatch() {
+      if (state.isOcrRunning) return;
+      const canvas = document.createElement('canvas');
+      canvas.width = 1000;
+      canvas.height = 760;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 34px Inter, Arial, sans-serif';
+      ctx.fillText('QUARTERLY INFRASTRUCTURE REPORT', 60, 95);
+
+      ctx.font = 'bold 22px Inter, Arial, sans-serif';
+      ctx.fillText('Summary Metrics', 60, 165);
+
+      ctx.font = '20px Inter, Arial, sans-serif';
+      ctx.fillStyle = '#1e293b';
+      ctx.fillText('- Client-side Vision OCR: SmolVLM-256M (Web CPU Default)', 75, 215);
+      ctx.fillText('- Optional Toggles: WebGPU Acceleration & Tesseract.js v5', 75, 255);
+      ctx.fillText('- Export Formats: Markdown (.md), DOCX, LaTeX (.tex), Typst PDF', 75, 295);
+
+      ctx.font = 'bold 22px Inter, Arial, sans-serif';
+      ctx.fillStyle = '#0f172a';
+      ctx.fillText('Budget Table', 60, 375);
+      ctx.font = '19px monospace';
+      ctx.fillText('Item                | Allocation', 60, 420);
+      ctx.fillText('Compute / Storage   | $1,450', 60, 455);
+      ctx.fillText('Security Audit      | $620', 60, 490);
+
+      const blob = await new Promise((res) => canvas.toBlob(res, 'image/png'));
+      const file = new window.File([blob], 'sample-scan.png', { type: 'image/png' });
+      const prevAppend = els.appendModeCheckbox.checked;
+      els.appendModeCheckbox.checked = false;
+      await ingestFilesAndRunOcr([file]);
+      els.appendModeCheckbox.checked = prevAppend;
+    }
+
+    // Engine & Backend toggle listeners
+    els.engineVlmBtn.addEventListener('click', () => {
+      state.ocrEngine = 'vlm';
+      syncEngineToggleUi();
+      renderSidebarThumbnails();
+      showToast('Switched OCR engine to Vision VLM (SmolVLM-256M).', 'info');
+    });
+
+    els.engineTesseractBtn.addEventListener('click', () => {
+      state.ocrEngine = 'tesseract';
+      syncEngineToggleUi();
+      renderSidebarThumbnails();
+      showToast('Switched OCR engine to Tesseract.js v5 (optional toggle).', 'info');
+    });
+
+    els.backendCpuBtn.addEventListener('click', () => {
+      state.vlmBackend = 'wasm';
+      visionEngine.setDevice('wasm');
+      syncEngineToggleUi();
+      renderSidebarThumbnails();
+      showToast('Vision VLM backend set to Web CPU (Default).', 'info');
+    });
+
+    els.backendGpuBtn.addEventListener('click', () => {
+      state.vlmBackend = 'webgpu';
+      visionEngine.setDevice('webgpu');
+      syncEngineToggleUi();
+      renderSidebarThumbnails();
+      showToast('Vision VLM backend set to WebGPU (Optional).', 'info');
+    });
+
+    // Language popover listeners
+    els.langPickerTrigger.addEventListener('click', (e) => {
+      e.stopPropagation();
+      renderLanguagePickerUi();
+      els.langPickerPopover.classList.toggle('hidden');
+    });
+    els.closeLangPopoverBtn.addEventListener('click', () => els.langPickerPopover.classList.add('hidden'));
+    document.addEventListener('click', (e) => {
+      if (!els.langPickerPopover.contains(e.target) && !els.langPickerTrigger.contains(e.target)) {
+        els.langPickerPopover.classList.add('hidden');
+      }
+    });
+
+    els.applyLangToAllPagesBtn.addEventListener('click', () => {
+      const combo = getGlobalLangCombo();
+      state.items.forEach((item) => { item.langCombo = combo; });
+      renderSidebarThumbnails();
+      els.langPickerPopover.classList.add('hidden');
+      showToast(`Assigned ${combo} to queued items.`);
+    });
+
+    els.reOcrAllPagesBtn.addEventListener('click', async () => {
+      els.langPickerPopover.classList.add('hidden');
+      if (!state.items.length) return;
+      state.items.forEach((item) => { item.status = 'pending'; });
+      renderSidebarThumbnails();
+      await runOcrOnTargetItems(state.items);
+    });
+
+    // Cache modal listeners
+    els.openCacheModalBtn.addEventListener('click', async () => {
+      await refreshCacheUi();
+      els.cacheManagerModal.classList.remove('hidden');
+    });
+    els.closeCacheModalBtn.addEventListener('click', () => els.cacheManagerModal.classList.add('hidden'));
+    els.cacheManagerModal.addEventListener('click', (e) => {
+      if (e.target === els.cacheManagerModal) els.cacheManagerModal.classList.add('hidden');
+    });
+
+    els.precacheAllBtn.addEventListener('click', async () => {
+      els.precacheAllBtn.disabled = true;
+      try {
+        visionEngine.setDevice(state.vlmBackend);
+        showProgress(10, 'Pre-caching SmolVLM-256M Vision model...', false);
+        await visionEngine.ensureInitialized((pct, msg) => showProgress(pct, msg, false));
+        showProgress(55, 'Pre-caching Pandoc WASM...', false);
+        await pandocEngine.ensureInitialized((pct, msg) => showProgress(55 + pct * 0.25, msg, false));
+        showProgress(82, 'Pre-caching Typst WASM...', false);
+        await typstEngine.ensureInitialized((pct, msg) => showProgress(pct, msg, false));
+        await refreshCacheUi();
+        showProgress(100, 'Vision VLM + WASM engines cached!', false);
+        showToast('Pre-cached Vision VLM and WASM engines.');
+        hideProgress(2000);
+      } catch (err) {
+        showToast(`Pre-cache error: ${err.message}`, 'error');
+      } finally {
+        els.precacheAllBtn.disabled = false;
+      }
+    });
+
+    els.clearCacheBtn.addEventListener('click', async () => {
+      await cacheDB.clearAll();
+      pandocEngine.wasmModule = null;
+      pandocEngine.loadingPromise = null;
+      typstEngine.initialized = false;
+      typstEngine.initPromise = null;
+      await refreshCacheUi();
+      showToast('Cleared IndexedDB cache.', 'info');
+    });
+
+    // Export listeners
+    function getMarkdownOrWarn() {
+      const md = els.markdownEditor.value.trim();
+      if (!md) {
+        showToast('Editor is empty.', 'info');
+        return null;
+      }
+      return els.markdownEditor.value;
+    }
+
+    els.exportMdBtn.addEventListener('click', () => {
+      const md = getMarkdownOrWarn();
+      if (!md) return;
+      triggerBlobDownload(new Blob([md], { type: 'text/markdown;charset=utf-8' }), `${state.baseFileName}.md`);
+      showToast(`Downloaded ${state.baseFileName}.md`);
+    });
+
+    els.exportDocxBtn.addEventListener('click', async () => {
+      const md = getMarkdownOrWarn();
+      if (!md) return;
+      try {
+        const { bytes, source } = await pandocEngine.markdownToDocx(md, (pct, msg) => showProgress(pct, msg, false));
+        triggerBlobDownload(
+          new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }),
+          `${state.baseFileName}.docx`
+        );
+        showToast(`Exported ${state.baseFileName}.docx (${source})`);
+        hideProgress(1800);
+        await refreshCacheUi();
+      } catch (err) {
+        showToast(`DOCX error: ${err.message}`, 'error');
+      }
+    });
+
+    els.exportTexBtn.addEventListener('click', async () => {
+      const md = getMarkdownOrWarn();
+      if (!md) return;
+      try {
+        const { latex, source } = await pandocEngine.markdownToLatex(md, (pct, msg) => showProgress(pct, msg, false));
+        triggerBlobDownload(new Blob([latex], { type: 'application/x-tex;charset=utf-8' }), `${state.baseFileName}.tex`);
+        showToast(`Exported ${state.baseFileName}.tex (${source})`);
+        hideProgress(1800);
+        await refreshCacheUi();
+      } catch (err) {
+        showToast(`LaTeX error: ${err.message}`, 'error');
+      }
+    });
+
+    els.exportPdfBtn.addEventListener('click', async () => {
+      const md = getMarkdownOrWarn();
+      if (!md) return;
+      try {
+        const { typst, engine } = await pandocEngine.markdownToTypst(md, (pct, msg) => showProgress(pct * 0.45, msg, false));
+        const { pdfBytes, fullTypstSource } = await typstEngine.compileToPdf(typst, state.baseFileName, (pct, msg) =>
+          showProgress(pct, msg, false)
+        );
+        state.lastGeneratedTypst = fullTypstSource;
+        triggerBlobDownload(new Blob([pdfBytes], { type: 'application/pdf' }), `${state.baseFileName}.pdf`);
+        showToast(`Compiled ${state.baseFileName}.pdf (${engine})`);
+        hideProgress(2000);
+        await refreshCacheUi();
+      } catch (err) {
+        showToast(`Typst PDF error: ${err.message}`, 'error');
+      }
+    });
+
+    els.viewTypstBtn.addEventListener('click', async () => {
+      const md = getMarkdownOrWarn();
+      if (!md) return;
+      const { typst, engine } = await pandocEngine.markdownToTypst(md);
+      const fullTypst = typstEngine.wrapWithDocumentPreamble(typst, state.baseFileName);
+      state.lastGeneratedTypst = fullTypst;
+      els.typstModalMeta.textContent = `Generated via ${engine}`;
+      els.typstSourceCode.textContent = fullTypst;
+      els.typstSourceModal.classList.remove('hidden');
+    });
+
+    els.downloadTypstFileBtn.addEventListener('click', () => {
+      if (!state.lastGeneratedTypst) return;
+      triggerBlobDownload(new Blob([state.lastGeneratedTypst], { type: 'text/plain;charset=utf-8' }), `${state.baseFileName}.typ`);
+    });
+    els.closeTypstModalBtn.addEventListener('click', () => els.typstSourceModal.classList.add('hidden'));
+
+    // Formatting & workspace controls
+    function applyMarkdownFormatting(type) {
+      const ta = els.markdownEditor;
+      const start = ta.selectionStart;
+      const end = ta.selectionEnd;
+      const val = ta.value;
+      const selected = val.substring(start, end);
+      const map = {
+        bold: `**${selected || 'bold text'}**`,
+        italic: `*${selected || 'italic text'}*`,
+        h1: `# ${selected || 'Heading 1'}`,
+        h2: `## ${selected || 'Heading 2'}`,
+        list: selected ? selected.split('\n').map((l) => `- ${l}`).join('\n') : '- Item 1\n- Item 2',
+        code: `\`\`\`\n${selected || 'code block'}\n\`\`\``,
+        math: `$$\n${selected || 'E = mc^2'}\n$$`,
+        table: `| Col 1 | Col 2 |\n| --- | --- |\n| A | B |`,
+      };
+      const insert = map[type] || '';
+      ta.value = val.substring(0, start) + insert + val.substring(end);
+      ta.focus();
+      syncPreviewAndStats();
+    }
+
+    document.querySelectorAll('.md-tool').forEach((btn) => {
+      btn.addEventListener('click', () => applyMarkdownFormatting(btn.dataset.md));
+    });
+
+    els.copyMarkdownBtn.addEventListener('click', () => {
+      if (!els.markdownEditor.value) return;
+      navigator.clipboard?.writeText(els.markdownEditor.value).catch(() => {});
+      showToast('Markdown copied to clipboard!');
+    });
+
+    document.querySelectorAll('.view-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.view;
+        document.querySelectorAll('.view-btn').forEach((b) => {
+          const active = b.dataset.view === mode;
+          b.className = active
+            ? 'view-btn px-2.5 py-1 rounded-lg text-xs font-semibold bg-white text-indigo-600 shadow-2xs transition'
+            : 'view-btn px-2.5 py-1 rounded-lg text-xs font-medium text-slate-600 hover:text-slate-900 transition';
+        });
+        if (mode === 'split') {
+          els.workspaceGrid.className = 'flex-1 grid grid-cols-1 lg:grid-cols-2 gap-3 min-h-[72vh]';
+          els.editorPane.classList.remove('hidden');
+          els.previewPane.classList.remove('hidden');
+        } else if (mode === 'editor') {
+          els.workspaceGrid.className = 'flex-1 grid grid-cols-1 gap-3 min-h-[72vh]';
+          els.editorPane.classList.remove('hidden');
+          els.previewPane.classList.add('hidden');
+        } else {
+          els.workspaceGrid.className = 'flex-1 grid grid-cols-1 gap-3 min-h-[72vh]';
+          els.editorPane.classList.add('hidden');
+          els.previewPane.classList.remove('hidden');
+        }
+      });
+    });
+
+    els.collapseSidebarBtn.addEventListener('click', () => {
+      els.pagesSidebar.classList.add('hidden');
+      els.expandSidebarBtn.classList.remove('hidden');
+      els.expandSidebarBtn.classList.add('inline-flex');
+    });
+    els.expandSidebarBtn.addEventListener('click', () => {
+      els.pagesSidebar.classList.remove('hidden');
+      els.expandSidebarBtn.classList.add('hidden');
+      els.expandSidebarBtn.classList.remove('inline-flex');
+    });
+
+    els.clearItemsBtn.addEventListener('click', () => {
+      if (state.isOcrRunning) return;
+      state.items = [];
+      els.ocrConfidenceLabel.classList.add('hidden');
+      renderSidebarThumbnails();
+    });
+
+    els.cancelOcrBtn.addEventListener('click', () => {
+      if (state.isOcrRunning) state.cancelOcrRequested = true;
+    });
+
+    els.sampleDocBtn.addEventListener('click', loadAndScanSampleBatch);
+    els.mediaFileInput.addEventListener('change', async (e) => {
+      if (e.target.files?.length) await ingestFilesAndRunOcr(e.target.files);
+    });
+    els.sidebarDropZone.addEventListener('click', () => els.mediaFileInput.click());
+    els.addMoreImagesBtn.addEventListener('click', () => els.mediaFileInput.click());
+
+    let dragCounter = 0;
+    window.addEventListener('dragenter', (e) => {
+      e.preventDefault();
+      dragCounter++;
+      els.dragOverlay.classList.remove('hidden');
+    });
+    window.addEventListener('dragleave', (e) => {
+      e.preventDefault();
+      dragCounter--;
+      if (dragCounter <= 0) {
+        dragCounter = 0;
+        els.dragOverlay.classList.add('hidden');
+      }
+    });
+    window.addEventListener('dragover', (e) => e.preventDefault());
+    window.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      dragCounter = 0;
+      els.dragOverlay.classList.add('hidden');
+      if (e.dataTransfer?.files?.length) await ingestFilesAndRunOcr(e.dataTransfer.files);
+    });
+
+    els.closeInspectModalBtn.addEventListener('click', () => els.pageInspectModal.classList.add('hidden'));
+    els.pageInspectModal.addEventListener('click', (e) => {
+      if (e.target === els.pageInspectModal) els.pageInspectModal.classList.add('hidden');
+    });
+    els.markdownEditor.addEventListener('input', syncPreviewAndStats);
+
+    // Init with Web CPU ('wasm') as default
+    syncEngineToggleUi();
+    renderLanguagePickerUi();
+
+    els.markdownEditor.value = `# Vision OCR Studio (Web CPU Default + WebGPU & Tesseract Toggles)
+
+- **Default Engine & Compute**: **SmolVLM-256M-Instruct** (\`q4\` quantized) running on **Web CPU (WASM)** locally in your browser (<2 GB footprint).
+- **Optional Toggles**: Switch between **Web CPU** and **WebGPU** acceleration, or toggle to **Tesseract v5** anytime in the top bar.
+- **Exports**: Download as \`.md\`, \`.docx\`, \`.tex\`, \`.typ\`, or compile a vector \`.pdf\` via Typst WASM.
+
+> Click **Sample Scan** or drop a PDF/image to extract Markdown.
+`;
+    syncPreviewAndStats();
+    refreshCacheUi();
+  </script>
+</body>
+</html>
