@@ -823,12 +823,17 @@
       AutoProcessor,
       AutoModelForVision2Seq,
       RawImage,
+      TextStreamer,
+      InterruptableStoppingCriteria,
       env as transformersEnv,
     } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1/+esm';
 
     // Configure Transformers.js safely for browser execution
     transformersEnv.allowLocalModels = false;
     transformersEnv.useBrowserCache = true;
+    try {
+      transformersEnv.backends.onnx.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 2);
+    } catch (_) {}
 
     if (window.pdfjsLib) {
       pdfjsLib.GlobalWorkerOptions.workerSrc =
@@ -967,9 +972,23 @@
         }
       }
 
-      async recognizeCanvas(canvas, onTokenProgress) {
+      async recognizeCanvas(canvas, onTokenProgress, onGenProgress) {
         const { processor, model } = await this.ensureInitialized(onTokenProgress);
-        const image = await RawImage.fromCanvas(canvas);
+        // Mobile-friendly: cap the page size so image splitting yields only a few
+        // 512px tiles (a full-res page can create 15+ tiles and exhaust phone RAM).
+        const MAX_SIDE = 1024;
+        let srcCanvas = canvas;
+        const longest = Math.max(canvas.width, canvas.height);
+        if (longest > MAX_SIDE) {
+          const k = MAX_SIDE / longest;
+          srcCanvas = document.createElement('canvas');
+          srcCanvas.width = Math.max(1, Math.round(canvas.width * k));
+          srcCanvas.height = Math.max(1, Math.round(canvas.height * k));
+          const c2d = srcCanvas.getContext('2d');
+          c2d.imageSmoothingQuality = 'high';
+          c2d.drawImage(canvas, 0, 0, srcCanvas.width, srcCanvas.height);
+        }
+        const image = await RawImage.fromCanvas(srcCanvas);
 
         const messages = [
           {
@@ -987,9 +1006,25 @@
         const prompt = processor.apply_chat_template(messages, { add_generation_prompt: true });
         const inputs = await processor(prompt, [image], { do_image_splitting: true });
 
+        const MAX_NEW = 768;
+        let nTok = 0;
+        let partial = '';
+        this.stopper = new InterruptableStoppingCriteria();
+        const streamer = new TextStreamer(processor.tokenizer, {
+          skip_prompt: true,
+          skip_special_tokens: true,
+          callback_function: (t) => { partial += t; },
+          token_callback_function: () => {
+            nTok++;
+            if (onGenProgress && nTok % 4 === 0) onGenProgress(nTok, MAX_NEW, partial);
+          },
+        });
+
         const generatedIds = await model.generate({
           ...inputs,
-          max_new_tokens: 1024,
+          streamer,
+          stopping_criteria: this.stopper,
+          max_new_tokens: MAX_NEW,
           do_sample: false,
           repetition_penalty: 1.1,
         });
@@ -997,6 +1032,7 @@
         const inputLen = inputs.input_ids.dims.at(-1);
         const trimmedIds = generatedIds.slice(null, [inputLen, null]);
         const decoded = processor.batch_decode(trimmedIds, { skip_special_tokens: true });
+        try { inputs.pixel_values?.dispose?.(); generatedIds.dispose?.(); } catch (_) {}
         return (decoded[0] || '').trim();
       }
     }
@@ -1986,9 +2022,18 @@ ${typstBody}
 
             const prettyBackend = visionEngine.device === 'wasm' ? 'Web CPU' : 'WebGPU';
             const pct = 35 + Math.round(((i + 0.5) / totalCount) * 62);
-            showProgress(pct, `Vision VLM (${prettyBackend}) scanning ${i + 1}/${totalCount}: ${item.title}...`, true);
+            showProgress(pct, `Vision VLM (${prettyBackend}) reading image ${i + 1}/${totalCount} (first tokens can take 1-2 min on phone CPU)...`, true);
 
-            const extracted = await visionEngine.recognizeCanvas(item.canvas);
+            const base = 35 + (i / totalCount) * 62;
+            const span = 62 / totalCount;
+            const extracted = await visionEngine.recognizeCanvas(item.canvas, null, (n, max) => {
+              showProgress(
+                Math.min(97, Math.round(base + (n / max) * span)),
+                `Vision VLM (${prettyBackend}) generating ${i + 1}/${totalCount}: ${n} tokens...`,
+                true
+              );
+              if (state.cancelOcrRequested) visionEngine.stopper?.interrupt();
+            });
             item.status = 'done';
             item.engineUsed = `SmolVLM-256M (${prettyBackend})`;
             item.confidence = null;
