@@ -32,7 +32,7 @@
     };
   </script>
 
-  <!-- IndexedDB Transparent Asset Interceptor (Must run BEFORE Tesseract.js) -->
+  <!-- IndexedDB Transparent Asset Interceptor (Must run BEFORE PDF.js / Tesseract.js) -->
   <script>
     (function () {
       const DB_NAME = 'pdf-md-studio-libs-v1';
@@ -177,6 +177,7 @@
         if (!urlStr || typeof urlStr !== 'string') return null;
         if (!urlStr.startsWith('http://') && !urlStr.startsWith('https://')) return null;
 
+        // Always pass Hugging Face Hub / ONNX model streams straight to nativeFetch
         if (
           urlStr.includes('huggingface.co') ||
           urlStr.includes('hf.co') ||
@@ -208,6 +209,14 @@
             label: langMatch ? `${langMatch[1]} (${cleanName})` : cleanName,
             langCode: langMatch ? langMatch[1].toLowerCase() : null,
             version: 'tesseract-v5',
+          };
+        }
+        if (urlStr.includes('pdf.worker.min.js')) {
+          return {
+            store: STORE_WASM,
+            key: 'pdfjs-worker',
+            label: 'PDF.js Worker',
+            version: '3.11.174',
           };
         }
         return null;
@@ -272,253 +281,8 @@
     })();
   </script>
 
-  <!-- Mobile On-Screen Debug Console -->
-  <script>
-    (function () {
-      const MAX_LOGS = 500;
-      const entries = [];
-      let currentGroupIndent = 0;
-      let activeFilter = 'all';
-      let isOpen = false;
-
-      const nativeConsole = {
-        log: console.log.bind(console),
-        warn: console.warn.bind(console),
-        error: console.error.bind(console),
-        info: console.info ? console.info.bind(console) : console.log.bind(console),
-        table: console.table ? console.table.bind(console) : console.log.bind(console),
-        group: console.group ? console.group.bind(console) : console.log.bind(console),
-        groupCollapsed: console.groupCollapsed
-          ? console.groupCollapsed.bind(console)
-          : console.log.bind(console),
-        groupEnd: console.groupEnd ? console.groupEnd.bind(console) : () => {},
-      };
-
-      function formatArg(arg) {
-        if (arg instanceof Error) {
-          return `${arg.name}: ${arg.message}\n${arg.stack || ''}`.trim();
-        }
-        if (typeof arg === 'object' && arg !== null) {
-          try {
-            return JSON.stringify(arg, null, 2);
-          } catch (_) {
-            return String(arg);
-          }
-        }
-        return String(arg);
-      }
-
-      function formatTable(data) {
-        if (Array.isArray(data) || (typeof data === 'object' && data !== null)) {
-          try {
-            return JSON.stringify(data, null, 2);
-          } catch (_) {}
-        }
-        return String(data);
-      }
-
-      const ui = {};
-
-      function pushEntry(level, args, forceText = null) {
-        const time = new Date().toISOString().split('T')[1].slice(0, 12);
-        const text = forceText !== null ? forceText : args.map(formatArg).join(' ');
-        const indent = currentGroupIndent;
-
-        entries.push({ time, level, text, indent });
-        if (entries.length > MAX_LOGS) {
-          entries.shift();
-        }
-        renderLogs();
-      }
-
-      function updateBadge() {
-        if (!ui.countEl || !ui.toggleBtn) return;
-        const errCount = entries.filter((e) => e.level === 'error').length;
-        const warnCount = entries.filter((e) => e.level === 'warn').length;
-        ui.countEl.textContent = String(entries.length);
-
-        if (errCount > 0) {
-          ui.toggleBtn.className =
-            'fixed bottom-5 left-4 z-50 inline-flex items-center gap-1.5 px-3 py-2 rounded-full text-xs font-mono font-bold bg-rose-600 text-white shadow-lg border border-rose-400 cursor-pointer';
-        } else if (warnCount > 0) {
-          ui.toggleBtn.className =
-            'fixed bottom-5 left-4 z-50 inline-flex items-center gap-1.5 px-3 py-2 rounded-full text-xs font-mono font-bold bg-amber-600 text-white shadow-lg border border-amber-300 cursor-pointer';
-        } else {
-          ui.toggleBtn.className =
-            'fixed bottom-5 left-4 z-50 inline-flex items-center gap-1.5 px-3 py-2 rounded-full text-xs font-mono font-bold bg-slate-900 text-emerald-300 shadow-lg border border-slate-700 hover:border-indigo-400 cursor-pointer';
-        }
-      }
-
-      function renderLogs() {
-        updateBadge();
-        if (!isOpen || !ui.listEl) return;
-
-        const filtered = entries.filter((item) => {
-          if (activeFilter === 'vlm') return item.text.includes('[VLM') || item.text.includes('[TESS') || item.text.includes('[MuPDF');
-          if (activeFilter === 'issue') return item.level === 'error' || item.level === 'warn';
-          return true;
-        });
-
-        if (!filtered.length) {
-          ui.listEl.innerHTML =
-            '<div class="py-8 text-center text-slate-500 font-mono text-xs">No matching console logs yet.</div>';
-          return;
-        }
-
-        const colorMap = {
-          log: 'text-slate-200 border-slate-800',
-          info: 'text-sky-300 border-slate-800',
-          warn: 'text-amber-300 bg-amber-950/30 border-amber-900/50',
-          error: 'text-rose-300 bg-rose-950/40 border-rose-900/60',
-          group: 'text-indigo-300 font-semibold border-slate-800',
-        };
-
-        ui.listEl.innerHTML = filtered
-          .map((item) => {
-            const cls = colorMap[item.level] || colorMap.log;
-            const padLeft = Math.min(48, item.indent * 12);
-            const escaped = item.text
-              .replace(/&/g, '&amp;')
-              .replace(/</g, '&lt;')
-              .replace(/>/g, '&gt;');
-            return `<div class="px-2.5 py-1.5 border-b ${cls} font-mono text-[11px] leading-snug whitespace-pre-wrap break-words" style="padding-left:${10 + padLeft}px"><span class="text-slate-500 mr-1.5">${item.time}</span><span class="uppercase text-[9px] px-1 py-0.2 rounded bg-white/5 mr-1.5">${item.level}</span>${escaped}</div>`;
-          })
-          .join('');
-
-        ui.listEl.scrollTop = ui.listEl.scrollHeight;
-      }
-
-      console.log = function (...args) {
-        nativeConsole.log(...args);
-        pushEntry('log', args);
-      };
-      console.info = function (...args) {
-        nativeConsole.info(...args);
-        pushEntry('info', args);
-      };
-      console.warn = function (...args) {
-        nativeConsole.warn(...args);
-        pushEntry('warn', args);
-      };
-      console.error = function (...args) {
-        nativeConsole.error(...args);
-        pushEntry('error', args);
-      };
-      console.table = function (data, columns) {
-        nativeConsole.table(data, columns);
-        pushEntry('log', [data], formatTable(data));
-      };
-      console.group = function (...args) {
-        nativeConsole.group(...args);
-        pushEntry('group', args, `▼ ${args.map(formatArg).join(' ')}`);
-        currentGroupIndent++;
-      };
-      console.groupCollapsed = function (...args) {
-        nativeConsole.groupCollapsed(...args);
-        pushEntry('group', args, `▸ ${args.map(formatArg).join(' ')}`);
-        currentGroupIndent++;
-      };
-      console.groupEnd = function () {
-        nativeConsole.groupEnd();
-        currentGroupIndent = Math.max(0, currentGroupIndent - 1);
-      };
-
-      window.addEventListener('error', (event) => {
-        pushEntry('error', [], `Uncaught Error: ${event.message} (${event.filename}:${event.lineno})`);
-      });
-      window.addEventListener('unhandledrejection', (event) => {
-        pushEntry('error', [], `Unhandled Promise Rejection: ${formatArg(event.reason)}`);
-      });
-
-      function mountMobileConsole() {
-        if (document.getElementById('mobileConsoleDrawer')) return;
-
-        const toggleBtn = document.createElement('button');
-        toggleBtn.id = 'mobileConsoleToggleBtn';
-        toggleBtn.type = 'button';
-        toggleBtn.innerHTML = `<span>Console</span><span id="mobileConsoleCount" class="px-1.5 py-0.2 rounded-full bg-white/15 text-[10px]">0</span>`;
-        toggleBtn.className =
-          'fixed bottom-5 left-4 z-50 inline-flex items-center gap-1.5 px-3 py-2 rounded-full text-xs font-mono font-bold bg-slate-900 text-emerald-300 shadow-lg border border-slate-700 cursor-pointer';
-
-        const drawer = document.createElement('div');
-        drawer.id = 'mobileConsoleDrawer';
-        drawer.className =
-          'hidden fixed inset-x-2 bottom-2 z-50 h-[46vh] max-h-[420px] bg-slate-950 text-slate-100 border border-slate-700 rounded-2xl shadow-2xl flex flex-col overflow-hidden';
-        drawer.innerHTML = `
-          <div class="px-3 py-2 bg-slate-900 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-1.5">
-              <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
-              <span class="text-xs font-mono font-bold text-slate-200">Mobile Console</span>
-              <div class="inline-flex rounded-lg bg-slate-800 p-0.5 ml-1">
-                <button type="button" data-mfilter="all" class="mfilter-btn px-2 py-0.5 rounded text-[10px] font-mono font-semibold bg-indigo-600 text-white">All</button>
-                <button type="button" data-mfilter="vlm" class="mfilter-btn px-2 py-0.5 rounded text-[10px] font-mono font-medium text-slate-300">OCR/PDF</button>
-                <button type="button" data-mfilter="issue" class="mfilter-btn px-2 py-0.5 rounded text-[10px] font-mono font-medium text-slate-300">Warn/Err</button>
-              </div>
-            </div>
-            <div class="flex items-center gap-1.5">
-              <button id="mconsoleCopyBtn" type="button" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-mono font-semibold text-slate-200">Copy</button>
-              <button id="mconsoleClearBtn" type="button" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[10px] font-mono font-semibold text-amber-300">Clear</button>
-              <button id="mconsoleHideBtn" type="button" class="px-2 py-1 rounded bg-rose-600 hover:bg-rose-500 text-[10px] font-mono font-bold text-white">Hide</button>
-            </div>
-          </div>
-          <div id="mobileConsoleList" class="flex-1 overflow-y-auto"></div>
-        `;
-
-        document.body.appendChild(drawer);
-        document.body.appendChild(toggleBtn);
-
-        ui.toggleBtn = toggleBtn;
-        ui.countEl = document.getElementById('mobileConsoleCount');
-        ui.drawer = drawer;
-        ui.listEl = document.getElementById('mobileConsoleList');
-
-        toggleBtn.addEventListener('click', () => {
-          isOpen = true;
-          drawer.classList.remove('hidden');
-          toggleBtn.classList.add('hidden');
-          renderLogs();
-        });
-
-        document.getElementById('mconsoleHideBtn').addEventListener('click', () => {
-          isOpen = false;
-          drawer.classList.add('hidden');
-          toggleBtn.classList.remove('hidden');
-          updateBadge();
-        });
-
-        document.getElementById('mconsoleClearBtn').addEventListener('click', () => {
-          entries.length = 0;
-          renderLogs();
-        });
-
-        document.getElementById('mconsoleCopyBtn').addEventListener('click', () => {
-          const dump = entries.map((e) => `[${e.time}] [${e.level.toUpperCase()}] ${e.text}`).join('\n');
-          navigator.clipboard?.writeText(dump).catch(() => {});
-        });
-
-        drawer.querySelectorAll('.mfilter-btn').forEach((btn) => {
-          btn.addEventListener('click', () => {
-            activeFilter = btn.dataset.mfilter;
-            drawer.querySelectorAll('.mfilter-btn').forEach((b) => {
-              const on = b.dataset.mfilter === activeFilter;
-              b.className = on
-                ? 'mfilter-btn px-2 py-0.5 rounded text-[10px] font-mono font-semibold bg-indigo-600 text-white'
-                : 'mfilter-btn px-2 py-0.5 rounded text-[10px] font-mono font-medium text-slate-300';
-            });
-            renderLogs();
-          });
-        });
-
-        updateBadge();
-      }
-
-      if (document.readyState === 'loading') {
-        document.addEventListener('DOMContentLoaded', mountMobileConsole);
-      } else {
-        mountMobileConsole();
-      }
-    })();
-  </script>
+  <!-- PDF.js (v3.11.174 UMD) -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 
   <!-- Tesseract.js (v5) -->
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
@@ -572,32 +336,29 @@
             </button>
           </div>
           <p class="text-[11px] text-slate-500 truncate">
-            MuPDF Text-First Router • Tesseract.js v5 (Default) • Dedicated Web Worker SmolVLM-256M • TrOCR • Pandoc &amp; Typst WASM
+            SmolVLM-256M Vision OCR (Web CPU Default • WebGPU Toggle) • Tesseract.js v5 • Pandoc &amp; Typst WASM
           </p>
         </div>
       </div>
 
       <!-- Center: OCR Engine Toggle, Web CPU/WebGPU Backend Toggle, Language Picker, View Mode & Upload -->
       <div class="flex flex-wrap items-center gap-2">
-        <!-- OCR Engine Toggle: Tesseract v5 (Default) vs Vision VLM (Web Worker) vs Handwriting -->
+        <!-- OCR Engine Toggle: Vision VLM (Default) vs Tesseract.js (Optional) -->
         <div class="inline-flex rounded-xl bg-indigo-50/80 p-0.5 border border-indigo-200" role="group" aria-label="OCR Engine Toggle">
-          <button id="engineTesseractBtn" type="button" data-engine="tesseract" class="engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-600 text-white shadow-2xs transition cursor-pointer" title="Default: Tesseract.js v5 fast WASM OCR">
-            Tesseract v5
-          </button>
-          <button id="engineVlmBtn" type="button" data-engine="vlm" class="engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-medium text-indigo-900 hover:bg-white/80 transition cursor-pointer" title="Dedicated Web Worker: SmolVLM-256M Vision Model with token streaming">
+          <button id="engineVlmBtn" type="button" data-engine="vlm" class="engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-600 text-white shadow-2xs transition cursor-pointer" title="Default: SmolVLM-256M Vision Model (<2 GB total footprint)">
             Vision VLM
           </button>
-          <button id="engineTrocrBtn" type="button" data-engine="trocr" class="engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-medium text-indigo-900 hover:bg-white/80 transition cursor-pointer" title="Fast handwriting OCR: TrOCR-small (~60 MB, line by line)">
-            Handwriting
+          <button id="engineTesseractBtn" type="button" data-engine="tesseract" class="engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-medium text-indigo-900 hover:bg-white/80 transition cursor-pointer" title="Optional Toggle: Tesseract.js v5 classical OCR">
+            Tesseract v5
           </button>
         </div>
 
         <!-- VLM Compute Backend Toggle: Web CPU (WASM Default) vs WebGPU (Optional) -->
-        <div id="vlmBackendGroup" class="hidden inline-flex rounded-xl bg-emerald-50/80 p-0.5 border border-emerald-200" role="group" aria-label="VLM Compute Backend Toggle">
-          <button id="backendCpuBtn" type="button" data-backend="wasm" class="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white shadow-2xs transition cursor-pointer" title="Default: Web CPU (WASM) in Web Worker">
+        <div id="vlmBackendGroup" class="inline-flex rounded-xl bg-emerald-50/80 p-0.5 border border-emerald-200" role="group" aria-label="VLM Compute Backend Toggle">
+          <button id="backendCpuBtn" type="button" data-backend="wasm" class="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-600 text-white shadow-2xs transition cursor-pointer" title="Default: Web CPU (WASM) — maximum browser compatibility and stable memory">
             Web CPU
           </button>
-          <button id="backendGpuBtn" type="button" data-backend="webgpu" class="px-2.5 py-1 rounded-lg text-xs font-medium text-emerald-900 hover:bg-white/80 transition cursor-pointer" title="Optional Toggle: WebGPU hardware acceleration in Web Worker">
+          <button id="backendGpuBtn" type="button" data-backend="webgpu" class="px-2.5 py-1 rounded-lg text-xs font-medium text-emerald-900 hover:bg-white/80 transition cursor-pointer" title="Optional Toggle: WebGPU hardware acceleration (requires compatible GPU)">
             WebGPU
           </button>
         </div>
@@ -610,7 +371,7 @@
             </svg>
             <span class="text-[11px] font-semibold text-slate-500 hidden sm:inline">Langs:</span>
             <span id="activeLangComboBadge" class="text-xs font-mono font-bold text-indigo-700 bg-white px-2 py-0.5 rounded-md border border-indigo-200 shadow-2xs">
-              eng
+              eng+hin
             </span>
             <svg class="w-3.5 h-3.5 text-slate-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
@@ -623,7 +384,7 @@
               <div>
                 <h3 class="text-xs font-bold uppercase tracking-wider text-slate-800">Tesseract Multi-Language OCR</h3>
                 <p class="text-[11px] text-slate-500 mt-0.5">
-                  Used when PDF pages lack embedded text or for images/scans. Pick only needed languages for faster mobile scans.
+                  Used when toggled to <strong class="text-slate-700">Tesseract v5</strong>. Vision VLM handles layout &amp; text directly.
                 </p>
               </div>
               <button id="closeLangPopoverBtn" type="button" class="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100">
@@ -641,7 +402,7 @@
             <div>
               <div class="flex items-center justify-between mb-1.5">
                 <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400">Toggle Languages (1 to 4+ active)</span>
-                <span id="selectedLangCountLabel" class="text-[11px] font-mono font-semibold text-indigo-600">1 selected</span>
+                <span id="selectedLangCountLabel" class="text-[11px] font-mono font-semibold text-indigo-600">2 selected</span>
               </div>
               <div id="langChipsGrid" class="grid grid-cols-2 sm:grid-cols-3 gap-1.5 max-h-48 overflow-y-auto pr-1"></div>
             </div>
@@ -649,14 +410,14 @@
             <div class="pt-2.5 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-1.5 min-w-0">
                 <span class="text-[11px] text-slate-500">Combo:</span>
-                <code id="popoverComboPreview" class="text-xs font-mono font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100 truncate">eng</code>
+                <code id="popoverComboPreview" class="text-xs font-mono font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100 truncate">eng+hin</code>
               </div>
               <div class="flex items-center gap-1.5">
                 <button id="applyLangToAllPagesBtn" type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 transition">
                   Apply to All Pages
                 </button>
                 <button id="reOcrAllPagesBtn" type="button" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition">
-                  OCR All
+                  Re-OCR All
                 </button>
               </div>
             </div>
@@ -733,18 +494,13 @@
     <div id="statusBanner" class="bg-slate-50 border-t border-slate-200 px-4 py-1.5 text-xs flex flex-wrap items-center justify-between gap-2">
       <div class="flex flex-wrap items-center gap-3 text-[11px]">
         <span class="inline-flex items-center gap-1.5 text-slate-600">
-          <span class="w-2 h-2 rounded-full bg-sky-500"></span>
-          <span>Router: <strong class="text-slate-800 font-semibold">MuPDF Text &rarr; OCR</strong></span>
+          <span id="statusVisionDot" class="w-2 h-2 rounded-full bg-emerald-600"></span>
+          <span>Vision VLM (SmolVLM-256M): <strong id="statusVisionText" class="text-slate-800 font-semibold">Web CPU (Default)</strong></span>
         </span>
         <span class="text-slate-300">|</span>
         <span class="inline-flex items-center gap-1.5 text-slate-600">
           <span id="statusTesseractDot" class="w-2 h-2 rounded-full bg-emerald-500"></span>
-          <span>Tesseract.js v5: <strong id="statusTesseractText" class="text-slate-800 font-semibold">Default Ready</strong></span>
-        </span>
-        <span class="text-slate-300">|</span>
-        <span class="inline-flex items-center gap-1.5 text-slate-600">
-          <span id="statusVisionDot" class="w-2 h-2 rounded-full bg-emerald-600"></span>
-          <span>Vision VLM (Worker): <strong id="statusVisionText" class="text-slate-800 font-semibold">Worker Ready</strong></span>
+          <span>Tesseract.js v5: <strong id="statusTesseractText" class="text-slate-800 font-semibold">Optional Toggle</strong></span>
         </span>
         <span class="text-slate-300">|</span>
         <span class="inline-flex items-center gap-1.5 text-slate-600">
@@ -804,7 +560,7 @@
         <div class="p-2.5 border-b border-slate-100 flex flex-col gap-2">
           <div id="sidebarDropZone" class="p-3 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50/70 hover:border-indigo-400 hover:bg-indigo-50/40 transition cursor-pointer text-center">
             <p class="text-xs font-semibold text-slate-700">Drop PDF or Images here</p>
-            <p class="text-[10px] text-slate-500 mt-0.5">PDF (MuPDF text &rarr; OCR), PNG, JPG, WEBP, BMP, GIF, TIFF</p>
+            <p class="text-[10px] text-slate-500 mt-0.5">PDF, PNG, JPG, WEBP, BMP, GIF, TIFF</p>
           </div>
 
           <div class="flex items-center justify-between px-1">
@@ -865,7 +621,7 @@
           id="markdownEditor"
           dir="auto"
           spellcheck="false"
-          placeholder="Extracted Markdown from MuPDF text or OCR appears here. Edit freely or export to .md, .docx, .tex, or typeset .pdf..."
+          placeholder="OCR-extracted Markdown from your PDF pages or images appears here. Edit freely or export to .md, .docx, .tex, or typeset .pdf..."
           class="flex-1 w-full p-4 sm:p-5 bg-white text-slate-800 font-mono text-xs sm:text-sm leading-relaxed resize-none focus:outline-none"
         ></textarea>
 
@@ -901,7 +657,7 @@
         </svg>
       </div>
       <p class="text-xl font-bold text-white">Drop PDFs or Images (PNG, JPG, WEBP, BMP, TIFF)</p>
-      <p class="text-sm text-indigo-200 mt-1">MuPDF Text Extraction First &rarr; Tesseract.js v5 / Web Worker VLM / TrOCR Fallback</p>
+      <p class="text-sm text-indigo-200 mt-1">Default Web CPU Vision VLM (SmolVLM-256M) with WebGPU &amp; Tesseract toggles</p>
     </div>
   </div>
 
@@ -911,7 +667,7 @@
       <div class="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
         <div>
           <h3 id="inspectModalTitle" class="text-sm font-bold text-slate-900">Source Inspection</h3>
-          <p id="inspectModalMeta" class="text-[11px] text-slate-500">High-resolution page / OCR input canvas</p>
+          <p id="inspectModalMeta" class="text-[11px] text-slate-500">High-resolution OCR input canvas</p>
         </div>
         <button id="closeInspectModalBtn" type="button" class="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100">
           <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -982,7 +738,7 @@
 
           <div class="flex flex-wrap items-center gap-2">
             <button id="precacheAllBtn" type="button" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 transition shadow-xs">
-              <span>Pre-cache WASM Engines</span>
+              <span>Pre-cache Vision VLM + WASM</span>
             </button>
             <button id="clearCacheBtn" type="button" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-white text-rose-600 border border-rose-200 hover:bg-rose-50 transition">
               <span>Clear Cache</span>
@@ -991,26 +747,15 @@
         </div>
 
         <div class="flex flex-col gap-2.5">
-          <h4 class="text-xs font-bold uppercase tracking-wider text-slate-500">OCR &amp; Document Engine Binaries</h4>
+          <h4 class="text-xs font-bold uppercase tracking-wider text-slate-500">Vision &amp; Core Engine Binaries</h4>
 
           <div class="border border-slate-200 rounded-xl p-3 flex items-center justify-between gap-3">
             <div>
-              <p class="text-xs font-bold text-slate-800">Tesseract.js v5 Core &amp; Language Traineddata</p>
-              <p id="cacheCardOcrFiles" class="text-[11px] text-slate-500">Fallback OCR when PDF page lacks text or for images</p>
+              <p class="text-xs font-bold text-slate-800">SmolVLM-256M-Instruct (q4 quantized)</p>
+              <p id="cacheCardVisionMetaDesc" class="text-[11px] text-slate-500">Default Web CPU (WASM) Vision OCR via @huggingface/transformers (&lt;2 GB footprint)</p>
             </div>
             <div class="text-right shrink-0">
-              <span id="cacheCardOcrBadge" class="inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">Not Cached</span>
-              <p id="cacheCardOcrMeta" class="text-[11px] font-mono text-slate-400 mt-0.5">0.0 MB</p>
-            </div>
-          </div>
-
-          <div class="border border-slate-200 rounded-xl p-3 flex items-center justify-between gap-3">
-            <div>
-              <p class="text-xs font-bold text-slate-800">SmolVLM-256M-Instruct (Dedicated Web Worker)</p>
-              <p id="cacheCardVisionMetaDesc" class="text-[11px] text-slate-500">Off-main-thread Vision VLM via @huggingface/transformers (&lt;2 GB footprint)</p>
-            </div>
-            <div class="text-right shrink-0">
-              <span id="cacheCardVisionBadge" class="inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-slate-100 text-slate-600 border border-slate-200">Worker Ready</span>
+              <span id="cacheCardVisionBadge" class="inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Web CPU Ready</span>
             </div>
           </div>
 
@@ -1035,6 +780,17 @@
               <p id="cacheCardTypstMeta" class="text-[11px] font-mono text-slate-400 mt-0.5">~14.5 MB</p>
             </div>
           </div>
+
+          <div class="border border-slate-200 rounded-xl p-3 flex items-center justify-between gap-3">
+            <div>
+              <p class="text-xs font-bold text-slate-800">Tesseract.js v5 Core &amp; Language Traineddata</p>
+              <p id="cacheCardOcrFiles" class="text-[11px] text-slate-500">Optional toggle engine assets</p>
+            </div>
+            <div class="text-right shrink-0">
+              <span id="cacheCardOcrBadge" class="inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">Not Cached</span>
+              <p id="cacheCardOcrMeta" class="text-[11px] font-mono text-slate-400 mt-0.5">0.0 MB</p>
+            </div>
+          </div>
         </div>
 
         <div>
@@ -1053,390 +809,8 @@
     <span id="toastText">Ready</span>
   </div>
 
-  <!-- Dedicated Module Web Worker Source for Vision VLM (SmolVLM-256M-Instruct) -->
-  <script id="vlmWorkerScript" type="javascript/worker">
-    import {
-      AutoProcessor,
-      AutoModelForVision2Seq,
-      RawImage,
-      TextStreamer,
-      InterruptableStoppingCriteria,
-      env as transformersEnv,
-    } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1/+esm';
-
-    transformersEnv.allowLocalModels = false;
-    transformersEnv.useBrowserCache = true;
-    try {
-      transformersEnv.backends.onnx.wasm.numThreads = Math.min(4, self.navigator?.hardwareConcurrency || 2);
-    } catch (_) {}
-
-    const MODEL_ID = 'HuggingFaceTB/SmolVLM-256M-Instruct';
-    let processor = null;
-    let model = null;
-    let loadedDevice = null;
-    let loadingPromise = null;
-    let activeStopper = null;
-    let activeJobId = null;
-
-    function postEvent(type, payload = {}) {
-      self.postMessage({ type, ...payload });
-    }
-
-    async function ensureModelLoaded(requestedDevice, jobId) {
-      if (model && processor && loadedDevice === requestedDevice) {
-        return { processor, model, activeDevice: loadedDevice };
-      }
-
-      if (loadedDevice && loadedDevice !== requestedDevice) {
-        try { model?.dispose?.(); } catch (_) {}
-        model = null;
-        loadedDevice = null;
-        loadingPromise = null;
-      }
-
-      if (loadingPromise) {
-        return loadingPromise;
-      }
-
-      loadingPromise = (async () => {
-        let activeDevice = requestedDevice || 'wasm';
-
-        if (activeDevice === 'webgpu') {
-          let gpuOk = false;
-          if (typeof self.navigator !== 'undefined' && 'gpu' in self.navigator) {
-            try {
-              const adapter = await self.navigator.gpu.requestAdapter();
-              gpuOk = !!adapter;
-            } catch (_) {}
-          }
-          if (!gpuOk) {
-            activeDevice = 'wasm';
-            postEvent('telemetry', {
-              jobId,
-              stage: 'worker:device-fallback',
-              detail: { requested: 'webgpu', fallback: 'wasm' },
-            });
-          }
-        }
-
-        const prettyDevice = activeDevice === 'wasm' ? 'Web CPU' : 'WebGPU';
-        postEvent('status', {
-          jobId,
-          state: 'loading',
-          device: activeDevice,
-          label: `Loading SmolVLM (${prettyDevice}) in Worker...`,
-        });
-        postEvent('init-progress', {
-          jobId,
-          pct: 12,
-          message: `Worker downloading SmolVLM-256M (${prettyDevice})...`,
-        });
-
-        const progressCb = (info) => {
-          if (info && typeof info.progress === 'number') {
-            const pct = Math.min(35, 12 + Math.round(info.progress * 0.23));
-            postEvent('init-progress', {
-              jobId,
-              pct,
-              message: `Worker VLM (${prettyDevice}): ${info.file || 'loading weights'} (${Math.round(info.progress)}%)...`,
-            });
-          }
-        };
-
-        if (!processor) {
-          processor = await AutoProcessor.from_pretrained(MODEL_ID, {
-            progress_callback: progressCb,
-          });
-        }
-
-        const dtype =
-          activeDevice === 'webgpu'
-            ? { embed_tokens: 'fp16', vision_encoder: 'q4', decoder_model_merged: 'q4' }
-            : { embed_tokens: 'fp32', vision_encoder: 'q4', decoder_model_merged: 'q4' };
-
-        const loadedModel = await AutoModelForVision2Seq.from_pretrained(MODEL_ID, {
-          dtype,
-          device: activeDevice,
-          progress_callback: progressCb,
-        });
-
-        model = loadedModel;
-        loadedDevice = activeDevice;
-
-        postEvent('status', {
-          jobId,
-          state: 'ready',
-          device: activeDevice,
-          label: `Worker Ready (${prettyDevice})`,
-        });
-
-        return { processor, model, activeDevice };
-      })();
-
-      try {
-        return await loadingPromise;
-      } catch (err) {
-        loadingPromise = null;
-        postEvent('status', {
-          jobId,
-          state: 'idle',
-          device: requestedDevice,
-          label: 'Worker Load Failed (Retry)',
-        });
-        throw err;
-      }
-    }
-
-    async function runRecognition(msg) {
-      const { jobId, runId, title, device, imageBitmap, origWidth, origHeight } = msg;
-      activeJobId = jobId;
-      const runStart = performance.now();
-
-      try {
-        postEvent('telemetry', {
-          jobId,
-          runId,
-          stage: 'init:start',
-          detail: { startTime: runStart, title, device, worker: true },
-        });
-
-        const { processor: proc, model: mdl, activeDevice } = await ensureModelLoaded(device, jobId);
-
-        postEvent('telemetry', {
-          jobId,
-          runId,
-          stage: 'init:ready',
-          detail: { startTime: runStart, title, device: activeDevice, worker: true },
-        });
-
-        // Draw transferred ImageBitmap onto OffscreenCanvas inside the Web Worker
-        const prepStart = performance.now();
-        const MAX_SIDE = 1024;
-        const srcW = imageBitmap.width;
-        const srcH = imageBitmap.height;
-        const longest = Math.max(srcW, srcH);
-        const scale = longest > MAX_SIDE ? MAX_SIDE / longest : 1;
-        const targetW = Math.max(1, Math.round(srcW * scale));
-        const targetH = Math.max(1, Math.round(srcH * scale));
-
-        const offscreen = new OffscreenCanvas(targetW, targetH);
-        const ctx = offscreen.getContext('2d');
-        ctx.imageSmoothingQuality = 'high';
-        ctx.drawImage(imageBitmap, 0, 0, targetW, targetH);
-        try { imageBitmap.close(); } catch (_) {}
-
-        const image = await RawImage.fromCanvas(offscreen);
-        postEvent('telemetry', {
-          jobId,
-          runId,
-          stage: 'canvas:prep',
-          detail: {
-            startTime: runStart,
-            title,
-            origSize: `${origWidth || srcW}x${origHeight || srcH}`,
-            prepSize: `${targetW}x${targetH}`,
-            stepMs: Number((performance.now() - prepStart).toFixed(1)),
-          },
-        });
-
-        const inputsStart = performance.now();
-        const messages = [
-          {
-            role: 'user',
-            content: [
-              { type: 'image' },
-              {
-                type: 'text',
-                text: 'Extract all visible text from this image accurately as clean Markdown. Preserve headings, lists, tables, and exact wording without adding commentary.',
-              },
-            ],
-          },
-        ];
-
-        const prompt = proc.apply_chat_template(messages, { add_generation_prompt: true });
-        const inputs = await proc(prompt, [image], { do_image_splitting: true });
-        postEvent('telemetry', {
-          jobId,
-          runId,
-          stage: 'inputs:build',
-          detail: {
-            startTime: runStart,
-            title,
-            promptTokens: inputs.input_ids?.dims?.at(-1) ?? null,
-            pixelDims: inputs.pixel_values?.dims ?? null,
-            stepMs: Number((performance.now() - inputsStart).toFixed(1)),
-          },
-        });
-
-        const MAX_NEW = 2048;
-        let nTok = 0;
-        let fullText = '';
-        let firstTokenTime = null;
-        const genStart = performance.now();
-        activeStopper = new InterruptableStoppingCriteria();
-
-        const streamer = new TextStreamer(proc.tokenizer, {
-          skip_prompt: true,
-          skip_special_tokens: true,
-          callback_function: (chunk) => {
-            if (!chunk) return;
-            if (firstTokenTime === null) {
-              firstTokenTime = performance.now();
-              postEvent('telemetry', {
-                jobId,
-                runId,
-                stage: 'gen:ttft',
-                detail: {
-                  startTime: runStart,
-                  title,
-                  ttftMs: Number((firstTokenTime - genStart).toFixed(1)),
-                },
-              });
-            }
-            fullText += chunk;
-            postEvent('stream-chunk', {
-              jobId,
-              runId,
-              chunk,
-              fullText,
-              tokenCount: nTok,
-            });
-          },
-          token_callback_function: () => {
-            nTok++;
-            if (firstTokenTime === null) {
-              firstTokenTime = performance.now();
-              postEvent('telemetry', {
-                jobId,
-                runId,
-                stage: 'gen:ttft',
-                detail: {
-                  startTime: runStart,
-                  title,
-                  ttftMs: Number((firstTokenTime - genStart).toFixed(1)),
-                },
-              });
-            }
-            if (nTok % 4 === 0) {
-              const elapsedSec = Math.max(0.001, (performance.now() - (firstTokenTime || genStart)) / 1000);
-              const tokensPerSec = Number((nTok / elapsedSec).toFixed(2));
-              postEvent('gen-progress', {
-                jobId,
-                runId,
-                tokenCount: nTok,
-                maxTokens: MAX_NEW,
-                fullText,
-                tokensPerSec,
-              });
-            }
-          },
-        });
-
-        postEvent('telemetry', {
-          jobId,
-          runId,
-          stage: 'gen:start',
-          detail: { startTime: runStart, title, maxNewTokens: MAX_NEW },
-        });
-
-        const generatedIds = await mdl.generate({
-          ...inputs,
-          streamer,
-          stopping_criteria: activeStopper,
-          max_new_tokens: MAX_NEW,
-          do_sample: false,
-          repetition_penalty: 1.1,
-        });
-
-        const inputLen = inputs.input_ids.dims.at(-1);
-        const trimmedIds = generatedIds.slice(null, [inputLen, null]);
-        const decoded = proc.batch_decode(trimmedIds, { skip_special_tokens: true });
-        const finalText = ((decoded[0] || fullText) || '').trim();
-
-        try {
-          inputs.pixel_values?.dispose?.();
-          generatedIds.dispose?.();
-        } catch (_) {}
-
-        const endTime = performance.now();
-        const decodeSec = Math.max(0.001, (endTime - (firstTokenTime || genStart)) / 1000);
-        const tokensPerSec = Number((nTok / decodeSec).toFixed(2));
-
-        const stats = {
-          title,
-          device: activeDevice,
-          worker: true,
-          prepMs: Number((inputsStart - prepStart).toFixed(1)),
-          inputsMs: Number((genStart - inputsStart).toFixed(1)),
-          ttftMs: firstTokenTime ? Number((firstTokenTime - genStart).toFixed(1)) : null,
-          genMs: Number((endTime - genStart).toFixed(1)),
-          totalMs: Number((endTime - runStart).toFixed(1)),
-          tokens: nTok,
-          tokensPerSec,
-          chars: finalText.length,
-        };
-
-        postEvent('telemetry', {
-          jobId,
-          runId,
-          stage: 'gen:done',
-          detail: {
-            startTime: runStart,
-            title,
-            tokensGenerated: nTok,
-            totalGenMs: stats.genMs,
-            tokensPerSec,
-            outputChars: finalText.length,
-          },
-        });
-
-        postEvent('complete', {
-          jobId,
-          runId,
-          text: finalText,
-          activeDevice,
-          stats,
-        });
-      } catch (err) {
-        try { imageBitmap?.close?.(); } catch (_) {}
-        postEvent('error', {
-          jobId,
-          runId,
-          message: err?.message || String(err),
-        });
-      } finally {
-        if (activeJobId === jobId) {
-          activeJobId = null;
-          activeStopper = null;
-        }
-      }
-    }
-
-    self.onmessage = async (event) => {
-      const msg = event.data || {};
-      if (msg.type === 'preload') {
-        try {
-          await ensureModelLoaded(msg.device || 'wasm', msg.jobId || 'preload');
-          postEvent('preloaded', { jobId: msg.jobId || 'preload' });
-        } catch (err) {
-          postEvent('error', {
-            jobId: msg.jobId || 'preload',
-            message: err?.message || String(err),
-          });
-        }
-      } else if (msg.type === 'recognize') {
-        await runRecognition(msg);
-      } else if (msg.type === 'interrupt') {
-        if (activeStopper) {
-          activeStopper.interrupt();
-        }
-      }
-    };
-  </script>
-
-  <!-- ES Module: MuPDF WASM + Tesseract.js v5 + Dedicated Worker SmolVLM-256M + TrOCR + Pandoc/Typst WASM -->
+  <!-- ES Module: Vision VLM (SmolVLM-256M via @huggingface/transformers) + Tesseract.js v5 + Pandoc/Typst WASM -->
   <script type="module">
-
     import {
       WASI,
       File,
@@ -1446,54 +820,20 @@
     } from 'https://cdn.jsdelivr.net/npm/@bjorn3/browser_wasi_shim@0.4.2/+esm';
 
     import {
+      AutoProcessor,
+      AutoModelForVision2Seq,
       RawImage,
-      pipeline,
       env as transformersEnv,
     } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1/+esm';
 
-    /**
-     * MuPDF loader: dynamic import with CDN fallbacks (a failing static import
-     * would take the whole app down). Raw dist file keeps the .wasm path relative.
-     */
-    let mupdf = null;
-    let mupdfLoadPromise = null;
-    async function loadMupdf() {
-      if (mupdf) return mupdf;
-      if (!mupdfLoadPromise) {
-        mupdfLoadPromise = (async () => {
-          const urls = [
-            'https://cdn.jsdelivr.net/npm/mupdf/dist/mupdf.js',
-            'https://unpkg.com/mupdf/dist/mupdf.js',
-            'https://esm.sh/mupdf',
-            'https://cdn.jsdelivr.net/npm/mupdf/+esm',
-          ];
-          let lastErr = null;
-          for (const u of urls) {
-            try {
-              const m = await import(u);
-              const api = m.Document ? m : m.default && m.default.Document ? m.default : null;
-              if (!api) throw new Error('module has no Document export');
-              mupdf = api;
-              console.log('[MuPDF] loaded from', u);
-              return api;
-            } catch (e) {
-              lastErr = e;
-              console.warn('[MuPDF] failed to load from', u, e && e.message);
-            }
-          }
-          mupdfLoadPromise = null;
-          throw new Error('MuPDF failed to load: ' + (lastErr && lastErr.message));
-        })();
-      }
-      return mupdfLoadPromise;
-    }
-    loadMupdf().catch(() => {}); // warm up in background
-
+    // Configure Transformers.js safely for browser execution
     transformersEnv.allowLocalModels = false;
     transformersEnv.useBrowserCache = true;
-    try {
-      transformersEnv.backends.onnx.wasm.numThreads = Math.min(4, navigator.hardwareConcurrency || 2);
-    } catch (_) {}
+
+    if (window.pdfjsLib) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc =
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    }
 
     if (window.marked) {
       marked.setOptions({ gfm: true, breaks: true });
@@ -1506,126 +846,31 @@
     }
 
     /**
-     * VLM Telemetry Logger (Console + Mobile Console Drawer)
+     * =========================================================================
+     * Vision VLM Engine (SmolVLM-256M-Instruct via Transformers.js)
+     * Default backend: Web CPU ('wasm') with optional 'webgpu' toggle
+     * =========================================================================
      */
-    const vlmTelemetry = {
-      runSeq: 0,
-      log(runId, stage, detail = {}) {
-        const now = performance.now();
-        const relMs = detail.startTime != null ? `${(now - detail.startTime).toFixed(1)}ms` : 'n/a';
-        const { startTime, ...rest } = detail;
-        console.log(`[VLM #${runId}] [${stage}] (+${relMs})`, rest);
-      },
-      summary(runId, stats) {
-        console.groupCollapsed(`[VLM #${runId}] Worker Summary — ${stats.title} (${stats.tokensPerSec} tok/s)`);
-        console.table(stats);
-        console.groupEnd();
-      },
-    };
-
-    /**
-     * Dedicated Web Worker Bridge for Vision VLM (SmolVLM-256M-Instruct)
-     * Offloads model loading, OffscreenCanvas preprocessing, and token generation
-     * completely off the main UI thread while streaming progress & token chunks back.
-     */
-    class VisionVlmWorkerBridge {
+    class VisionVlmOcrEngine {
       constructor() {
-        this.device = 'wasm';
-        this.worker = null;
-        this.workerUrl = null;
-        this.pendingJobs = new Map();
-        this.activeJobId = null;
-      }
-
-      ensureWorker() {
-        if (this.worker) return this.worker;
-        const workerCodeEl = document.getElementById('vlmWorkerScript');
-        if (!workerCodeEl) {
-          throw new Error('VLM Web Worker source script not found.');
-        }
-        const blob = new Blob([workerCodeEl.textContent], { type: 'application/javascript' });
-        this.workerUrl = URL.createObjectURL(blob);
-        this.worker = new Worker(this.workerUrl, { type: 'module' });
-
-        this.worker.onmessage = (event) => {
-          const msg = event.data || {};
-          const job = msg.jobId ? this.pendingJobs.get(msg.jobId) : null;
-
-          if (msg.type === 'status') {
-            if (msg.device && msg.device !== this.device) {
-              this.device = msg.device;
-            }
-            this.updateUiStatus(msg.state, msg.label);
-            return;
-          }
-
-          if (msg.type === 'telemetry') {
-            vlmTelemetry.log(msg.runId ?? 0, msg.stage, msg.detail || {});
-            return;
-          }
-
-          if (!job) return;
-
-          if (msg.type === 'init-progress') {
-            job.onTokenProgress?.(msg.pct, msg.message);
-          } else if (msg.type === 'stream-chunk') {
-            if (msg.tokenCount % 6 === 0) {
-              vlmTelemetry.log(msg.runId ?? 0, 'gen:stream', {
-                tokenCount: msg.tokenCount,
-                totalChars: msg.fullText.length,
-                preview: msg.chunk.slice(0, 48),
-              });
-            }
-            job.onStreamChunk?.(msg.chunk, msg.fullText, msg.tokenCount);
-          } else if (msg.type === 'gen-progress') {
-            job.onGenProgress?.(msg.tokenCount, msg.maxTokens, msg.fullText, msg.tokensPerSec);
-          } else if (msg.type === 'preloaded') {
-            this.pendingJobs.delete(msg.jobId);
-            job.resolve(true);
-          } else if (msg.type === 'complete') {
-            this.pendingJobs.delete(msg.jobId);
-            if (this.activeJobId === msg.jobId) this.activeJobId = null;
-            if (msg.stats) {
-              vlmTelemetry.summary(msg.runId ?? 0, msg.stats);
-            }
-            job.resolve({ text: msg.text, activeDevice: msg.activeDevice, stats: msg.stats });
-          } else if (msg.type === 'error') {
-            this.pendingJobs.delete(msg.jobId);
-            if (this.activeJobId === msg.jobId) this.activeJobId = null;
-            job.reject(new Error(msg.message || 'VLM Web Worker error'));
-          }
-        };
-
-        this.worker.onerror = (errEvent) => {
-          const err = new Error(`VLM Worker runtime error: ${errEvent.message || 'unknown error'}`);
-          console.error('[VLM Worker]', err);
-          this.updateUiStatus('idle', 'Worker Error (Retry)');
-          for (const [id, job] of this.pendingJobs.entries()) {
-            this.pendingJobs.delete(id);
-            job.reject(err);
-          }
-          this.terminateWorker();
-        };
-
-        return this.worker;
-      }
-
-      terminateWorker() {
-        if (this.worker) {
-          try { this.worker.terminate(); } catch (_) {}
-          this.worker = null;
-        }
-        if (this.workerUrl) {
-          try { URL.revokeObjectURL(this.workerUrl); } catch (_) {}
-          this.workerUrl = null;
-        }
-        this.activeJobId = null;
+        this.modelId = 'HuggingFaceTB/SmolVLM-256M-Instruct';
+        this.processor = null;
+        this.model = null;
+        this.device = 'wasm'; // Web CPU ('wasm') is default
+        this.loadedDevice = null;
+        this.loadingPromise = null;
       }
 
       setDevice(targetDevice) {
         if (this.device !== targetDevice) {
           this.device = targetDevice;
-          const label = targetDevice === 'wasm' ? 'Web CPU (Worker)' : 'WebGPU (Worker)';
+          // Reset cached model if switching between Web CPU and WebGPU
+          if (this.loadedDevice && this.loadedDevice !== targetDevice) {
+            this.model = null;
+            this.loadingPromise = null;
+            this.loadedDevice = null;
+          }
+          const label = targetDevice === 'wasm' ? 'Web CPU (Default)' : 'WebGPU (Optional)';
           this.updateUiStatus('idle', label);
         }
       }
@@ -1645,218 +890,114 @@
         if (txt) txt.textContent = labelText;
         if (badge && state === 'ready') {
           const pretty = this.device === 'wasm' ? 'WEB CPU' : 'WEBGPU';
-          badge.textContent = `Worker (${pretty})`;
+          badge.textContent = `Loaded (${pretty})`;
           badge.className =
             'inline-block px-2 py-0.5 rounded-md text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200';
         }
       }
 
-      interruptActive() {
-        if (this.worker && this.activeJobId) {
-          this.worker.postMessage({ type: 'interrupt', jobId: this.activeJobId });
-        }
-      }
-
       async ensureInitialized(onProgress) {
-        const worker = this.ensureWorker();
-        const jobId = crypto.randomUUID();
-        return await new Promise((resolve, reject) => {
-          this.pendingJobs.set(jobId, {
-            resolve,
-            reject,
-            onTokenProgress: onProgress,
-          });
-          worker.postMessage({
-            type: 'preload',
-            jobId,
-            device: this.device,
-          });
-        });
-      }
-
-      async recognizeCanvas(canvas, onTokenProgress, onGenProgress, onStreamChunk, meta = {}) {
-        const worker = this.ensureWorker();
-        const jobId = crypto.randomUUID();
-        const runId = meta.runId ?? ++vlmTelemetry.runSeq;
-        this.activeJobId = jobId;
-
-        // Zero-copy transfer of canvas pixels as ImageBitmap to the Web Worker
-        const imageBitmap = await createImageBitmap(canvas);
-
-        return await new Promise((resolve, reject) => {
-          this.pendingJobs.set(jobId, {
-            resolve: (res) => resolve(res.text),
-            reject,
-            onTokenProgress,
-            onGenProgress,
-            onStreamChunk,
-          });
-
-          try {
-            worker.postMessage(
-              {
-                type: 'recognize',
-                jobId,
-                runId,
-                title: meta.title || 'canvas',
-                device: this.device,
-                imageBitmap,
-                origWidth: canvas.width,
-                origHeight: canvas.height,
-              },
-              [imageBitmap]
-            );
-          } catch (postErr) {
-            this.pendingJobs.delete(jobId);
-            if (this.activeJobId === jobId) this.activeJobId = null;
-            try { imageBitmap.close(); } catch (_) {}
-            reject(postErr);
-          }
-        });
-      }
-    }
-
-    /**
-     * Handwriting engine: TrOCR-small-handwritten (~60 MB, q8) + line segmentation
-     */
-    function segmentHandwritingLines(canvas) {
-      const W = canvas.width, H = canvas.height;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      const rgba = ctx.getImageData(0, 0, W, H).data;
-      const gray = new Uint8Array(W * H);
-      const hist = new Uint32Array(256);
-      for (let i = 0, j = 0; i < rgba.length; i += 4, j++) {
-        const g = (rgba[i] * 299 + rgba[i + 1] * 587 + rgba[i + 2] * 114) / 1000 | 0;
-        gray[j] = g; hist[g]++;
-      }
-      let sum = 0; for (let t = 0; t < 256; t++) sum += t * hist[t];
-      let wB = 0, sumB = 0, best = 0, thr = 128; const total = W * H;
-      for (let t = 0; t < 256; t++) {
-        wB += hist[t]; if (!wB) continue;
-        const wF = total - wB; if (!wF) break;
-        sumB += t * hist[t];
-        const mB = sumB / wB, mF = (sum - sumB) / wF;
-        const v = wB * wF * (mB - mF) * (mB - mF);
-        if (v > best) { best = v; thr = t; }
-      }
-      thr = Math.min(thr, 200);
-
-      const rowInk = new Float32Array(H);
-      for (let y = 0; y < H; y++) {
-        let c = 0; const o = y * W;
-        for (let x = 0; x < W; x++) if (gray[o + x] < thr) c++;
-        rowInk[y] = c;
-      }
-      for (let y = 0; y < H; y++) if (rowInk[y] > W * 0.6) rowInk[y] = 0;
-      const minInk = Math.max(2, W * 0.003);
-      const gapMax = Math.max(5, Math.round(H * 0.005));
-
-      let bands = [], start = -1, gap = 0;
-      for (let y = 0; y < H; y++) {
-        if (rowInk[y] > minInk) { if (start < 0) start = y; gap = 0; }
-        else if (start >= 0) { gap++; if (gap > gapMax) { bands.push([start, y - gap]); start = -1; gap = 0; } }
-      }
-      if (start >= 0) bands.push([start, H - 1 - gap]);
-
-      const hs = bands.map(b => b[1] - b[0] + 1).sort((a, b) => a - b);
-      const med = hs.length ? hs[hs.length >> 1] : 0;
-      bands = bands.filter(b => (b[1] - b[0] + 1) >= Math.max(14, med * 0.35));
-
-      const split = [];
-      for (const [a, b] of bands) {
-        const h = b - a + 1;
-        const n = med && h > med * 1.8 ? Math.round(h / med) : 1;
-        for (let k = 0; k < n; k++) split.push([a + Math.round(k * h / n), a + Math.round((k + 1) * h / n) - 1]);
-      }
-
-      const lines = [];
-      for (const [a, b] of split) {
-        let x0 = W, x1 = -1;
-        for (let y = a; y <= b; y++) {
-          if (rowInk[y] === 0) continue;
-          const o = y * W;
-          for (let x = 0; x < W; x++) if (gray[o + x] < thr) { if (x < x0) x0 = x; if (x > x1) x1 = x; }
+        if (this.model && this.processor && this.loadedDevice === this.device) {
+          return { processor: this.processor, model: this.model };
         }
-        if (x1 - x0 < 20) continue;
-        const padY = Math.max(6, Math.round((b - a + 1) * 0.2));
-        const padX = 12;
-        const sy = Math.max(0, a - padY), ey = Math.min(H - 1, b + padY);
-        const sx = Math.max(0, x0 - padX), ex = Math.min(W - 1, x1 + padX);
-        const c = document.createElement('canvas');
-        c.width = ex - sx + 1; c.height = ey - sy + 1;
-        const cctx = c.getContext('2d', { willReadFrequently: true });
-        cctx.fillStyle = '#fff'; cctx.fillRect(0, 0, c.width, c.height);
-        cctx.drawImage(canvas, sx, sy, c.width, c.height, 0, 0, c.width, c.height);
-        const id = cctx.getImageData(0, 0, c.width, c.height), d = id.data;
-        const h2 = new Uint32Array(256);
-        for (let i = 0; i < d.length; i += 4) { const g = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000 | 0; d[i] = g; h2[g]++; }
-        const n = d.length / 4; let acc = 0, lo = 0, hi = 255;
-        for (let t = 0; t < 256; t++) { acc += h2[t]; if (acc >= n * 0.02) { lo = t; break; } }
-        acc = 0; for (let t = 255; t >= 0; t--) { acc += h2[t]; if (acc >= n * 0.3) { hi = t; break; } }
-        if (hi - lo < 30) { lo = Math.max(0, hi - 30); }
-        for (let i = 0; i < d.length; i += 4) {
-          const v = Math.max(0, Math.min(255, ((d[i] - lo) / (hi - lo)) * 255));
-          d[i] = d[i + 1] = d[i + 2] = v;
-        }
-        cctx.putImageData(id, 0, 0);
-        lines.push(c);
-      }
-      return lines;
-    }
-
-    class TrocrHandwritingEngine {
-      constructor() {
-        this.modelId = 'Xenova/trocr-small-handwritten';
-        this.pipe = null;
-        this.loadingPromise = null;
-      }
-
-      setStatus(state, text) {
-        const dot = document.getElementById('statusVisionDot');
-        const txt = document.getElementById('statusVisionText');
-        if (dot) dot.className = state === 'ready' ? 'w-2 h-2 rounded-full bg-emerald-500'
-          : state === 'loading' ? 'w-2 h-2 rounded-full bg-indigo-500 animate-pulse' : 'w-2 h-2 rounded-full bg-emerald-600';
-        if (txt) txt.textContent = text;
-      }
-
-      async ensureInitialized(onProgress) {
-        if (this.pipe) return this.pipe;
         if (this.loadingPromise) return this.loadingPromise;
+
         this.loadingPromise = (async () => {
-          this.setStatus('loading', 'Loading TrOCR...');
-          const cb = (info) => {
+          let activeDevice = this.device;
+
+          // Verify WebGPU availability if user toggled to WebGPU; fallback cleanly to Web CPU
+          if (activeDevice === 'webgpu') {
+            let gpuOk = false;
+            if (typeof navigator !== 'undefined' && 'gpu' in navigator) {
+              try {
+                const adapter = await navigator.gpu.requestAdapter();
+                gpuOk = !!adapter;
+              } catch (_) {}
+            }
+            if (!gpuOk) {
+              activeDevice = 'wasm';
+              this.device = 'wasm';
+            }
+          }
+
+          const prettyDevice = activeDevice === 'wasm' ? 'Web CPU' : 'WebGPU';
+          this.updateUiStatus('loading', `Loading SmolVLM (${prettyDevice})...`);
+          if (onProgress) {
+            onProgress(12, `Downloading SmolVLM-256M (${prettyDevice})...`);
+          }
+
+          const progressCb = (info) => {
             if (onProgress && info && typeof info.progress === 'number') {
-              onProgress(Math.min(34, 8 + Math.round(info.progress * 0.26)),
-                `Handwriting model: ${info.file || 'loading'} (${Math.round(info.progress)}%)...`);
+              const pct = Math.min(35, 12 + Math.round(info.progress * 0.23));
+              onProgress(pct, `Vision VLM (${prettyDevice}): ${info.file || 'loading weights'} (${Math.round(info.progress)}%)...`);
             }
           };
-          try {
-            this.pipe = await pipeline('image-to-text', this.modelId, { dtype: 'q8', device: 'wasm', progress_callback: cb });
-          } catch (e) {
-            console.warn('TrOCR q8 load failed, retrying default dtype:', e);
-            this.pipe = await pipeline('image-to-text', this.modelId, { device: 'wasm', progress_callback: cb });
+
+          if (!this.processor) {
+            this.processor = await AutoProcessor.from_pretrained(this.modelId, {
+              progress_callback: progressCb,
+            });
           }
-          this.setStatus('ready', 'TrOCR Ready (Handwriting)');
-          return this.pipe;
+
+          // SmolVLM/Idefics3 is split into 3 ONNX parts; a single 'q4' for all parts
+          // (esp. the embedding table) produces garbage or fails to load.
+          const dtype =
+            activeDevice === 'webgpu'
+              ? { embed_tokens: 'fp16', vision_encoder: 'q4', decoder_model_merged: 'q4' }
+              : { embed_tokens: 'fp32', vision_encoder: 'q4', decoder_model_merged: 'q4' };
+
+          const model = await AutoModelForVision2Seq.from_pretrained(this.modelId, {
+            dtype,
+            device: activeDevice,
+            progress_callback: progressCb,
+          });
+
+          this.model = model;
+          this.loadedDevice = activeDevice;
+          this.updateUiStatus('ready', `Ready (${prettyDevice})`);
+          return { processor: this.processor, model: this.model };
         })();
-        try { return await this.loadingPromise; }
-        catch (err) { this.loadingPromise = null; this.setStatus('idle', 'Load Failed (Retry)'); throw err; }
+
+        try {
+          return await this.loadingPromise;
+        } catch (err) {
+          this.loadingPromise = null;
+          this.updateUiStatus('idle', 'Load Failed (Retry)');
+          throw err;
+        }
       }
 
-      async recognizeCanvas(canvas, onLine, shouldCancel) {
-        const pipe = await this.ensureInitialized();
-        const lines = segmentHandwritingLines(canvas);
-        if (!lines.length) return '';
-        const out = [];
-        for (let i = 0; i < lines.length; i++) {
-          if (shouldCancel && shouldCancel()) throw new Error('OCR cancelled by user.');
-          await new Promise((r) => setTimeout(r, 16));
-          const res = await pipe(RawImage.fromCanvas(lines[i]), { max_new_tokens: 64 });
-          const t = (res?.[0]?.generated_text || '').trim();
-          if (t) out.push(t);
-          if (onLine) onLine(i + 1, lines.length, t);
-        }
-        return out.join('\n');
+      async recognizeCanvas(canvas, onTokenProgress) {
+        const { processor, model } = await this.ensureInitialized(onTokenProgress);
+        const image = await RawImage.fromCanvas(canvas);
+
+        const messages = [
+          {
+            role: 'user',
+            content: [
+              { type: 'image' },
+              {
+                type: 'text',
+                text: 'Extract all visible text from this image accurately as clean Markdown. Preserve headings, lists, tables, and exact wording without adding commentary.',
+              },
+            ],
+          },
+        ];
+
+        const prompt = processor.apply_chat_template(messages, { add_generation_prompt: true });
+        const inputs = await processor(prompt, [image], { do_image_splitting: true });
+
+        const generatedIds = await model.generate({
+          ...inputs,
+          max_new_tokens: 1024,
+          do_sample: false,
+          repetition_penalty: 1.1,
+        });
+
+        const inputLen = inputs.input_ids.dims.at(-1);
+        const trimmedIds = generatedIds.slice(null, [inputLen, null]);
+        const decoded = processor.batch_decode(trimmedIds, { skip_special_tokens: true });
+        return (decoded[0] || '').trim();
       }
     }
 
@@ -2287,22 +1428,21 @@ ${typstBody}
     ];
 
     const MIXED_LANGUAGE_PRESETS = [
-      { label: 'English Only', langs: ['eng'] },
       { label: 'English + Hindi', langs: ['eng', 'hin'] },
+      { label: 'English Only', langs: ['eng'] },
       { label: 'English + Spanish', langs: ['eng', 'spa'] },
       { label: 'European Mix', langs: ['eng', 'fra', 'deu'] },
     ];
 
-    const visionEngine = new VisionVlmWorkerBridge();
-    const trocrEngine = new TrocrHandwritingEngine();
+    const visionEngine = new VisionVlmOcrEngine();
     const pandocEngine = new PandocWasiEngine();
     const typstEngine = new TypstWasmEngine();
 
     const state = {
-      ocrEngine: 'tesseract', // 'tesseract' (default) | 'vlm' (Web Worker) | 'trocr'
-      vlmBackend: 'wasm', // 'wasm' (Web CPU default) | 'webgpu'
+      ocrEngine: 'vlm', // 'vlm' (default) | 'tesseract' (optional toggle)
+      vlmBackend: 'wasm', // 'wasm' (Web CPU default) | 'webgpu' (optional toggle)
       baseFileName: 'document',
-      selectedLangs: ['eng'],
+      selectedLangs: ['eng', 'hin'],
       isOcrRunning: false,
       cancelOcrRequested: false,
       activeWorker: null,
@@ -2317,7 +1457,6 @@ ${typstBody}
     const els = {
       engineVlmBtn: document.getElementById('engineVlmBtn'),
       engineTesseractBtn: document.getElementById('engineTesseractBtn'),
-      engineTrocrBtn: document.getElementById('engineTrocrBtn'),
       vlmBackendGroup: document.getElementById('vlmBackendGroup'),
       backendCpuBtn: document.getElementById('backendCpuBtn'),
       backendGpuBtn: document.getElementById('backendGpuBtn'),
@@ -2447,13 +1586,16 @@ ${typstBody}
 
     function syncEngineToggleUi() {
       const isVlm = state.ocrEngine === 'vlm';
-      const on = 'engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-600 text-white shadow-2xs transition cursor-pointer';
-      const off = 'engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-medium text-indigo-900 hover:bg-white/80 transition cursor-pointer';
-      els.engineTesseractBtn.className = state.ocrEngine === 'tesseract' ? on : off;
-      els.engineVlmBtn.className = isVlm ? on : off;
-      els.engineTrocrBtn.className = state.ocrEngine === 'trocr' ? on : off;
+      els.engineVlmBtn.className = isVlm
+        ? 'engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-600 text-white shadow-2xs transition cursor-pointer'
+        : 'engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-medium text-indigo-900 hover:bg-white/80 transition cursor-pointer';
 
-      els.vlmBackendGroup.classList.toggle('hidden', !isVlm);
+      els.engineTesseractBtn.className = !isVlm
+        ? 'engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-semibold bg-indigo-600 text-white shadow-2xs transition cursor-pointer'
+        : 'engine-toggle-btn px-2.5 py-1 rounded-lg text-xs font-medium text-indigo-900 hover:bg-white/80 transition cursor-pointer';
+
+      // Show Web CPU / WebGPU backend toggle when Vision VLM is selected
+      els.vlmBackendGroup.style.display = isVlm ? 'inline-flex' : 'none';
 
       const isCpu = state.vlmBackend === 'wasm';
       els.backendCpuBtn.className = isCpu
@@ -2521,7 +1663,7 @@ ${typstBody}
       const allRecords = [...summary.wasmItems, ...summary.ocrItems];
       if (!allRecords.length) {
         els.cacheEntriesList.innerHTML =
-          '<div class="p-3 text-center text-slate-400">No IDB entries yet. Traineddata and WASM binaries cache locally as used.</div>';
+          '<div class="p-3 text-center text-slate-400">No IDB entries yet. Vision VLM weights cache in browser storage automatically on first run.</div>';
       } else {
         els.cacheEntriesList.innerHTML = allRecords
           .map((rec) => {
@@ -2632,7 +1774,7 @@ ${typstBody}
       }
     }
 
-    function reconstructMarkdownFromTesseract(ocrData, itemMeta, _index, totalCount) {
+    function reconstructMarkdownFromTesseract(ocrData, itemMeta, index, totalCount) {
       const lines = ocrData?.lines || [];
       const raw = lines.length
         ? lines
@@ -2642,36 +1784,15 @@ ${typstBody}
         : (ocrData?.text || '').trim();
 
       const text = raw || `*(No readable text detected in ${itemMeta.title})*`;
-      if (totalCount > 1 || state.items.length > 1) {
+      if (totalCount > 1) {
         return `<!-- ${itemMeta.title} [Tesseract: ${itemMeta.langCombo}] -->\n\n${text}`;
       }
       return text;
     }
 
-    function formatMupdfTextAsMarkdown(rawText, itemMeta, totalCount) {
-      const paragraphs = rawText
-        .replace(/\r\n/g, '\n')
-        .split(/\n\s*\n+/)
-        .map((block) =>
-          block
-            .split('\n')
-            .map((line) => line.replace(/[ \t]+/g, ' ').trim())
-            .filter(Boolean)
-            .join('  \n')
-        )
-        .filter(Boolean)
-        .join('\n\n');
-
-      const body = paragraphs || `*(No readable text extracted by MuPDF from ${itemMeta.title})*`;
-      if (totalCount > 1 || state.items.length > 1) {
-        return `<!-- ${itemMeta.title} [MuPDF Direct Text] -->\n\n${body}`;
-      }
-      return body;
-    }
-
     function rebuildCombinedMarkdownFromItems() {
       const combinedMd = state.items
-        .filter((it) => (it.status === 'done' || it.status === 'scanning') && it.markdown)
+        .filter((it) => it.status === 'done' && it.markdown)
         .map((it) => it.markdown)
         .join('\n\n---\n\n');
 
@@ -2709,20 +1830,13 @@ ${typstBody}
             ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 animate-pulse">OCR...</span>`
             : `<span class="px-1.5 py-0.5 rounded text-[10px] font-medium bg-slate-100 text-slate-500 border border-slate-200">Queued</span>`;
 
-        const isMupdf = item.engineUsed && item.engineUsed.startsWith('MuPDF');
         const engineTag =
-          isMupdf
-            ? `<span class="px-1 py-0.2 rounded text-[9px] font-mono font-bold bg-sky-50 text-sky-700 border border-sky-200">PDF</span>`
-            : item.engineUsed && item.engineUsed.startsWith('TrOCR')
-            ? `<span class="px-1 py-0.2 rounded text-[9px] font-mono font-bold bg-rose-50 text-rose-700 border border-rose-200">HW</span>`
-            : item.engineUsed && item.engineUsed.startsWith('SmolVLM')
-            ? `<span class="px-1 py-0.2 rounded text-[9px] font-mono font-bold bg-purple-50 text-purple-700 border border-purple-200">VLM</span>`
-            : `<span class="px-1 py-0.2 rounded text-[9px] font-mono font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">TESS</span>`;
+          item.engineUsed === 'Tesseract v5'
+            ? `<span class="px-1 py-0.2 rounded text-[9px] font-mono font-bold bg-amber-50 text-amber-800 border border-amber-200">TESS</span>`
+            : `<span class="px-1 py-0.2 rounded text-[9px] font-mono font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">VLM</span>`;
 
         const defaultBadge =
-          state.ocrEngine === 'trocr'
-            ? 'HANDWRITING'
-            : state.ocrEngine === 'vlm'
+          state.ocrEngine === 'vlm'
             ? state.vlmBackend === 'wasm'
               ? 'VLM • CPU'
               : 'VLM • GPU'
@@ -2754,115 +1868,17 @@ ${typstBody}
 
         card.querySelector('.inspect-thumb-btn').addEventListener('click', () => {
           els.inspectModalTitle.textContent = `#${idx + 1} — ${item.title}`;
-          els.inspectModalMeta.textContent = `${item.kind.toUpperCase()} • ${item.dimensions}${item.engineUsed ? ` • ${item.engineUsed}` : ''}`;
+          els.inspectModalMeta.textContent = `${item.kind.toUpperCase()} • ${item.dimensions}`;
           els.inspectModalImg.src = item.dataUrl;
           els.pageInspectModal.classList.remove('hidden');
         });
 
         card.querySelector('.reocr-item-btn').addEventListener('click', async () => {
-          item.forceOcr = true;
           await runOcrOnTargetItems([item]);
         });
 
         els.pageThumbnailsList.appendChild(card);
       });
-    }
-
-    /**
-     * MuPDF Page Rendering & Text Extraction Helpers
-     */
-    function pixmapToCanvas(pixmap) {
-      const w = Math.max(1, Math.round(pixmap.getWidth()));
-      const h = Math.max(1, Math.round(pixmap.getHeight()));
-      const src = pixmap.getPixels();
-      let stride = 0;
-      try { stride = pixmap.getStride(); } catch (_) {}
-      const bpp = stride >= w ? Math.round(stride / w) : Math.max(1, Math.round(src.length / (w * h)));
-      if (!stride || stride < w * bpp) stride = w * bpp;
-      let hasAlpha = false;
-      try { hasAlpha = !!pixmap.getAlpha(); } catch (_) {}
-      let hasCs = true;
-      try { hasCs = !!pixmap.getColorSpace(); } catch (_) {}
-      const colorants = bpp - (hasAlpha ? 1 : 0);
-
-      const rgba = new Uint8ClampedArray(w * h * 4);
-      for (let y = 0; y < h; y++) {
-        let si = y * stride;
-        let di = y * w * 4;
-        for (let x = 0; x < w; x++, si += bpp, di += 4) {
-          let r, g, b;
-          const a = hasAlpha ? src[si + bpp - 1] : 255;
-          if (!hasCs && bpp === 1) { // stencil mask: alpha-only
-            r = g = b = 0;
-            const m = src[si];
-            rgba[di] = 255 - m; rgba[di + 1] = 255 - m; rgba[di + 2] = 255 - m; rgba[di + 3] = 255;
-            continue;
-          }
-          if (colorants >= 4) { // CMYK (255 = full ink)
-            const k = 255 - src[si + 3];
-            r = ((255 - src[si]) * k) / 255;
-            g = ((255 - src[si + 1]) * k) / 255;
-            b = ((255 - src[si + 2]) * k) / 255;
-          } else if (colorants >= 3) {
-            r = src[si]; g = src[si + 1]; b = src[si + 2];
-          } else {
-            r = g = b = src[si];
-          }
-          if (a < 255) { // flatten over white so OCR/previews never see black
-            const f = a / 255;
-            r = r * f + 255 * (1 - f); g = g * f + 255 * (1 - f); b = b * f + 255 * (1 - f);
-          }
-          rgba[di] = r; rgba[di + 1] = g; rgba[di + 2] = b; rgba[di + 3] = 255;
-        }
-      }
-
-      const canvas = document.createElement('canvas');
-      canvas.width = w;
-      canvas.height = h;
-      canvas.getContext('2d').putImageData(new ImageData(rgba, w, h), 0, 0);
-      return canvas;
-    }
-
-    function safeDestroy(o) { try { o && o.destroy && o.destroy(); } catch (_) {} }
-
-    function extractMupdfPageText(page) {
-      let sText = null;
-      try {
-        sText = page.toStructuredText('preserve-whitespace');
-        const text = sText && typeof sText.asText === 'function' ? sText.asText() : '';
-        return (text || '').trim();
-      } catch (err) {
-        console.warn('[MuPDF] toStructuredText failed, falling back to OCR:', err);
-        return '';
-      } finally {
-        safeDestroy(sText);
-      }
-    }
-
-    /**
-     * Decision Layer:
-     * Returns true when MuPDF extracted enough usable text to skip OCR.
-     */
-    function isMupdfTextUsable(text) {
-      if (!text) return false;
-      const compact = text.replace(/\s+/g, '');
-      if (compact.length < 25) return false;
-      const replacementCount = (text.match(/\uFFFD/g) || []).length;
-      if (replacementCount / Math.max(1, compact.length) > 0.15) return false;
-      return true;
-    }
-
-    function prepCanvasForTesseract(canvas, maxSide = 1800) {
-      const longest = Math.max(canvas.width, canvas.height);
-      if (longest <= maxSide) return canvas;
-      const k = maxSide / longest;
-      const out = document.createElement('canvas');
-      out.width = Math.max(1, Math.round(canvas.width * k));
-      out.height = Math.max(1, Math.round(canvas.height * k));
-      const ctx = out.getContext('2d');
-      ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(canvas, 0, 0, out.width, out.height);
-      return out;
     }
 
     async function renderImageFileToCanvasItem(file, defaultLangCombo) {
@@ -2895,7 +1911,6 @@ ${typstBody}
           dataUrl: canvas.toDataURL('image/png'),
           canvas,
           status: 'pending',
-          forceOcr: false,
           langCombo: defaultLangCombo,
           markdown: '',
           confidence: null,
@@ -2906,104 +1921,46 @@ ${typstBody}
       }
     }
 
-    /**
-     * Decision-aware PDF processor:
-     * 1. Try extracting text with MuPDF.
-     * 2. If usable text exists, use it directly.
-     * 3. Otherwise mark the page for OCR fallback.
-     */
-    async function processPdfFileWithDecisionLayer(file, defaultLangCombo, onStepProgress) {
-      const t0 = performance.now();
-      await loadMupdf();
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const doc = mupdf.Document.openDocument(bytes, 'application/pdf');
-      try {
-        if (doc.needsPassword && doc.needsPassword()) {
-          const pw = prompt(`"${file.name}" is password protected. Enter password:`);
-          if (!pw || !doc.authenticatePassword(pw)) throw new Error('Wrong or missing PDF password.');
-        }
-        const totalPages = doc.countPages();
-        const pdfItems = [];
-        let lastErr = null;
-        let mupdfTextPages = 0;
-        let ocrFallbackPages = 0;
+    async function renderPdfFileToCanvasItems(file, defaultLangCombo, onRenderProgress) {
+      const arrayBuffer = await file.arrayBuffer();
+      const pdfDoc = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+      const totalPages = pdfDoc.numPages;
+      const pdfItems = [];
 
-        for (let p = 0; p < totalPages; p++) {
-          if (state.cancelOcrRequested) break;
-          const pageNum = p + 1;
-          if (onStepProgress) onStepProgress(pageNum, totalPages, `Inspecting "${file.name}" p.${pageNum}/${totalPages}...`);
-          await new Promise((r) => setTimeout(r, 12));
+      for (let p = 1; p <= totalPages; p++) {
+        if (state.cancelOcrRequested) break;
+        if (onRenderProgress) onRenderProgress(p, totalPages);
 
-          let page = null, pixmap = null;
-          try {
-            page = doc.loadPage(p);
-            const extractedText = extractMupdfPageText(page);
-            const hasNativeText = isMupdfTextUsable(extractedText);
+        const page = await pdfDoc.getPage(p);
+        const viewport = page.getViewport({ scale: 1.75 });
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
 
-            pixmap = page.toPixmap(mupdf.Matrix.scale(2, 2), mupdf.ColorSpace.DeviceRGB, false, true);
-            const canvas = pixmapToCanvas(pixmap);
-            const itemTitle = totalPages > 1 ? `${file.name} (p.${pageNum})` : file.name;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvasContext: ctx, viewport }).promise;
 
-            if (hasNativeText) {
-              mupdfTextPages++;
-              console.log(`[MuPDF] Decision -> TEXT (${extractedText.length} chars) for "${itemTitle}"`);
-              pdfItems.push({
-                id: crypto.randomUUID(),
-                kind: 'pdf',
-                title: itemTitle,
-                dimensions: `${canvas.width}×${canvas.height}px`,
-                dataUrl: canvas.toDataURL('image/png'),
-                canvas,
-                status: 'done',
-                forceOcr: false,
-                langCombo: defaultLangCombo,
-                markdown: '',
-                _rawMupdfText: extractedText,
-                confidence: null,
-                engineUsed: 'MuPDF Text',
-              });
-            } else {
-              ocrFallbackPages++;
-              console.log(`[MuPDF] Decision -> OCR FALLBACK for "${itemTitle}" (insufficient embedded text)`);
-              pdfItems.push({
-                id: crypto.randomUUID(),
-                kind: 'pdf',
-                title: itemTitle,
-                dimensions: `${canvas.width}×${canvas.height}px`,
-                dataUrl: canvas.toDataURL('image/png'),
-                canvas,
-                status: 'pending',
-                forceOcr: false,
-                langCombo: defaultLangCombo,
-                markdown: '',
-                confidence: null,
-                engineUsed: null,
-              });
-            }
-          } catch (e) {
-            lastErr = e;
-            console.error(`[MuPDF] page ${pageNum} failed:`, e);
-          } finally {
-            safeDestroy(pixmap);
-            safeDestroy(page);
-          }
-        }
-
-        if (!pdfItems.length && lastErr) throw lastErr;
-        console.log(
-          `[MuPDF] Decision summary for "${file.name}": ${mupdfTextPages} direct text, ${ocrFallbackPages} OCR fallback in ${(performance.now() - t0).toFixed(1)}ms`
-        );
-        return { pdfItems, mupdfTextPages, ocrFallbackPages };
-      } finally {
-        safeDestroy(doc);
+        pdfItems.push({
+          id: crypto.randomUUID(),
+          kind: 'pdf',
+          title: totalPages > 1 ? `${file.name} (p.${p})` : file.name,
+          dimensions: `${Math.round(viewport.width)}×${Math.round(viewport.height)}px`,
+          dataUrl: canvas.toDataURL('image/png'),
+          canvas,
+          status: 'pending',
+          langCombo: defaultLangCombo,
+          markdown: '',
+          confidence: null,
+          engineUsed: null,
+        });
       }
+      return pdfItems;
     }
 
     /**
-     * Run OCR using active engine:
-     * - 'tesseract' (default fast WASM)
-     * - 'vlm' (dedicated Web Worker SmolVLM-256M with live token streaming)
-     * - 'trocr' (handwriting line-by-line)
+     * Run OCR using active engine ('vlm' default on Web CPU or 'tesseract' toggle)
      */
     async function runOcrOnTargetItems(targetItems) {
       if (!targetItems || !targetItems.length) return;
@@ -3017,33 +1974,7 @@ ${typstBody}
       const totalCount = targetItems.length;
 
       try {
-        if (state.ocrEngine === 'trocr') {
-          await trocrEngine.ensureInitialized((pct, msg) => showProgress(pct, msg, true));
-          for (let i = 0; i < totalCount; i++) {
-            if (state.cancelOcrRequested) throw new Error('OCR cancelled by user.');
-            const item = targetItems[i];
-            item.status = 'scanning';
-            renderSidebarThumbnails();
-            const base = 35 + (i / totalCount) * 62;
-            const span = 62 / totalCount;
-            const extracted = await trocrEngine.recognizeCanvas(
-              item.canvas,
-              (n, tot) => showProgress(Math.min(97, Math.round(base + (n / tot) * span)),
-                `Handwriting: item ${i + 1}/${totalCount}, line ${n}/${tot}...`, true),
-              () => state.cancelOcrRequested
-            );
-            item.status = 'done';
-            item.forceOcr = false;
-            item.engineUsed = 'TrOCR handwriting';
-            item.confidence = null;
-            item.markdown =
-              totalCount > 1 || state.items.length > 1
-                ? `<!-- ${item.title} [${item.engineUsed}] -->\n\n${extracted}`
-                : extracted;
-            renderSidebarThumbnails();
-            rebuildCombinedMarkdownFromItems();
-          }
-        } else if (state.ocrEngine === 'vlm') {
+        if (state.ocrEngine === 'vlm') {
           visionEngine.setDevice(state.vlmBackend);
           await visionEngine.ensureInitialized((pct, msg) => showProgress(pct, msg, true));
 
@@ -3054,67 +1985,20 @@ ${typstBody}
             renderSidebarThumbnails();
 
             const prettyBackend = visionEngine.device === 'wasm' ? 'Web CPU' : 'WebGPU';
-            const runId = ++vlmTelemetry.runSeq;
-            const prefix =
-              totalCount > 1 || state.items.length > 1
-                ? `<!-- ${item.title} [SmolVLM-256M Worker (${prettyBackend})] -->\n\n`
-                : '';
+            const pct = 35 + Math.round(((i + 0.5) / totalCount) * 62);
+            showProgress(pct, `Vision VLM (${prettyBackend}) scanning ${i + 1}/${totalCount}: ${item.title}...`, true);
 
-            item.markdown = prefix;
-            item.engineUsed = `SmolVLM-256M (${prettyBackend})`;
-
-            const base = 35 + (i / totalCount) * 62;
-            const span = 62 / totalCount;
-            showProgress(
-              Math.round(base),
-              `Worker VLM (${prettyBackend}) reading ${i + 1}/${totalCount}...`,
-              true
-            );
-
-            let lastEditorSync = 0;
-            const pushLiveEditorUpdate = (force = false) => {
-              const now = performance.now();
-              if (!force && now - lastEditorSync < 60) return;
-              lastEditorSync = now;
-              const ta = els.markdownEditor;
-              const nearBottom = ta.scrollHeight - ta.scrollTop - ta.clientHeight < 48;
-              rebuildCombinedMarkdownFromItems();
-              if (nearBottom) {
-                ta.scrollTop = ta.scrollHeight;
-              }
-            };
-
-            const extracted = await visionEngine.recognizeCanvas(
-              item.canvas,
-              (pct, msg) => showProgress(pct, msg, true),
-              (n, max, _partial, tokPerSec) => {
-                showProgress(
-                  Math.min(97, Math.round(base + (n / max) * span)),
-                  `Worker VLM (${prettyBackend}) ${i + 1}/${totalCount}: ${n} tok (${tokPerSec} tok/s)...`,
-                  true
-                );
-                if (state.cancelOcrRequested) {
-                  vlmTelemetry.log(runId, 'gen:cancel-requested', { title: item.title, tokenCount: n });
-                  visionEngine.interruptActive();
-                }
-              },
-              (_chunk, accumulated) => {
-                item.status = 'scanning';
-                item.engineUsed = `SmolVLM-256M (${prettyBackend})`;
-                item.markdown = `${prefix}${accumulated}`;
-                pushLiveEditorUpdate(false);
-              },
-              { runId, title: item.title }
-            );
-
+            const extracted = await visionEngine.recognizeCanvas(item.canvas);
             item.status = 'done';
-            item.forceOcr = false;
             item.engineUsed = `SmolVLM-256M (${prettyBackend})`;
             item.confidence = null;
-            item.markdown = `${prefix}${extracted}`;
+            item.markdown =
+              totalCount > 1 || state.items.length > 1
+                ? `<!-- ${item.title} [${item.engineUsed}] -->\n\n${extracted}`
+                : extracted;
 
             renderSidebarThumbnails();
-            pushLiveEditorUpdate(true);
+            rebuildCombinedMarkdownFromItems();
           }
         } else {
           const combo = getGlobalLangCombo();
@@ -3123,7 +2007,6 @@ ${typstBody}
           statusDot.className = 'w-2 h-2 rounded-full bg-indigo-500 animate-pulse';
           statusText.textContent = `Loading (${combo})...`;
 
-          const tInit0 = performance.now();
           const worker = await Tesseract.createWorker(combo, 1, {
             logger: (m) => {
               if (m.status === 'recognizing text' && typeof m.progress === 'number') {
@@ -3135,11 +2018,7 @@ ${typstBody}
               }
             },
           });
-          await worker.setParameters({
-            tessedit_pageseg_mode: Tesseract.PSM.AUTO,
-          });
           state.activeWorker = worker;
-          console.log(`[TESS] Worker ready (${combo}) in ${(performance.now() - tInit0).toFixed(1)}ms`);
           statusText.textContent = `Scanning (${combo})...`;
 
           for (let i = 0; i < totalCount; i++) {
@@ -3149,15 +2028,9 @@ ${typstBody}
             item.status = 'scanning';
             renderSidebarThumbnails();
 
-            const scanInput = prepCanvasForTesseract(item.canvas, 1800);
-            const tScan0 = performance.now();
-            const res = await worker.recognize(scanInput);
-            const elapsedMs = (performance.now() - tScan0).toFixed(1);
-            console.log(`[TESS] ${item.title} done in ${elapsedMs}ms (conf: ${Math.round(res?.data?.confidence ?? 0)}%)`);
-
+            const res = await worker.recognize(item.canvas);
             const globalIndex = state.items.indexOf(item);
             item.status = 'done';
-            item.forceOcr = false;
             item.engineUsed = 'Tesseract v5';
             item.confidence = res?.data?.confidence ?? 0;
             item.markdown = reconstructMarkdownFromTesseract(
@@ -3178,7 +2051,7 @@ ${typstBody}
         }
 
         showProgress(100, `OCR complete (${totalCount} item${totalCount === 1 ? '' : 's'})!`, false);
-        showToast(`Extracted Markdown via OCR for ${totalCount} item${totalCount === 1 ? '' : 's'}!`);
+        showToast(`Extracted Markdown from ${totalCount} item${totalCount === 1 ? '' : 's'}!`);
         hideProgress(2000);
         await refreshCacheUi();
       } catch (err) {
@@ -3230,8 +2103,6 @@ ${typstBody}
       }
 
       const defaultLangCombo = getGlobalLangCombo();
-      let totalMupdfPages = 0;
-      let totalOcrFallbackPages = 0;
 
       try {
         showProgress(5, `Preparing ${files.length} file${files.length === 1 ? '' : 's'}...`, false);
@@ -3239,13 +2110,9 @@ ${typstBody}
           const isPdf =
             file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
           if (isPdf) {
-            const { pdfItems, mupdfTextPages, ocrFallbackPages } = await processPdfFileWithDecisionLayer(
-              file,
-              defaultLangCombo,
-              (p, total, msg) => showProgress(5 + (p / total) * 12, msg, false)
-            );
-            totalMupdfPages += mupdfTextPages;
-            totalOcrFallbackPages += ocrFallbackPages;
+            const pdfItems = await renderPdfFileToCanvasItems(file, defaultLangCombo, (p, total) => {
+              showProgress(5 + (p / total) * 8, `Rendering PDF "${file.name}" page ${p}/${total}...`, false);
+            });
             state.items.push(...pdfItems);
           } else {
             const imgItem = await renderImageFileToCanvasItem(file, defaultLangCombo);
@@ -3254,24 +2121,8 @@ ${typstBody}
           renderSidebarThumbnails();
         }
 
-        // Format MuPDF-extracted items now that total item count is known
-        for (const it of state.items) {
-          if (it._rawMupdfText != null && !it.markdown) {
-            it.markdown = formatMupdfTextAsMarkdown(it._rawMupdfText, it, state.items.length);
-            delete it._rawMupdfText;
-          }
-        }
-        rebuildCombinedMarkdownFromItems();
-        renderSidebarThumbnails();
-
-        const ocrNeededItems = state.items.filter((item) => item.forceOcr || item.status !== 'done');
-        if (ocrNeededItems.length > 0) {
-          await runOcrOnTargetItems(ocrNeededItems);
-        } else if (totalMupdfPages > 0 && totalOcrFallbackPages === 0) {
-          showProgress(100, `Extracted text directly via MuPDF (${totalMupdfPages} page${totalMupdfPages === 1 ? '' : 's'}).`, false);
-          showToast(`MuPDF extracted text directly (${totalMupdfPages} page${totalMupdfPages === 1 ? '' : 's'}).`);
-          hideProgress(2000);
-        }
+        const pendingItems = state.items.filter((item) => item.status !== 'done');
+        await runOcrOnTargetItems(pendingItems);
       } finally {
         els.mediaFileInput.value = '';
       }
@@ -3295,9 +2146,9 @@ ${typstBody}
 
       ctx.font = '20px Inter, Arial, sans-serif';
       ctx.fillStyle = '#1e293b';
-      ctx.fillText('- Decision Layer: MuPDF Text First -> OCR Fallback', 75, 215);
-      ctx.fillText('- Default OCR Engine: Tesseract.js v5 (Fast Mobile WASM)', 75, 255);
-      ctx.fillText('- Vision VLM: SmolVLM-256M in Dedicated Web Worker', 75, 295);
+      ctx.fillText('- Client-side Vision OCR: SmolVLM-256M (Web CPU Default)', 75, 215);
+      ctx.fillText('- Optional Toggles: WebGPU Acceleration & Tesseract.js v5', 75, 255);
+      ctx.fillText('- Export Formats: Markdown (.md), DOCX, LaTeX (.tex), Typst PDF', 75, 295);
 
       ctx.font = 'bold 22px Inter, Arial, sans-serif';
       ctx.fillStyle = '#0f172a';
@@ -3315,18 +2166,19 @@ ${typstBody}
       els.appendModeCheckbox.checked = prevAppend;
     }
 
-    els.engineTesseractBtn.addEventListener('click', () => {
-      state.ocrEngine = 'tesseract';
-      syncEngineToggleUi();
-      renderSidebarThumbnails();
-      showToast('Switched fallback OCR engine to Tesseract.js v5 (Default).', 'info');
-    });
-
+    // Engine & Backend toggle listeners
     els.engineVlmBtn.addEventListener('click', () => {
       state.ocrEngine = 'vlm';
       syncEngineToggleUi();
       renderSidebarThumbnails();
-      showToast('Switched fallback OCR engine to Vision VLM (Web Worker).', 'info');
+      showToast('Switched OCR engine to Vision VLM (SmolVLM-256M).', 'info');
+    });
+
+    els.engineTesseractBtn.addEventListener('click', () => {
+      state.ocrEngine = 'tesseract';
+      syncEngineToggleUi();
+      renderSidebarThumbnails();
+      showToast('Switched OCR engine to Tesseract.js v5 (optional toggle).', 'info');
     });
 
     els.backendCpuBtn.addEventListener('click', () => {
@@ -3334,7 +2186,7 @@ ${typstBody}
       visionEngine.setDevice('wasm');
       syncEngineToggleUi();
       renderSidebarThumbnails();
-      showToast('Vision VLM Worker backend set to Web CPU.', 'info');
+      showToast('Vision VLM backend set to Web CPU (Default).', 'info');
     });
 
     els.backendGpuBtn.addEventListener('click', () => {
@@ -3342,18 +2194,10 @@ ${typstBody}
       visionEngine.setDevice('webgpu');
       syncEngineToggleUi();
       renderSidebarThumbnails();
-      showToast('Vision VLM Worker backend set to WebGPU.', 'info');
+      showToast('Vision VLM backend set to WebGPU (Optional).', 'info');
     });
 
-    els.engineTrocrBtn.addEventListener('click', () => {
-      state.ocrEngine = 'trocr';
-      syncEngineToggleUi();
-      renderSidebarThumbnails();
-      showToast('Switched fallback OCR to Handwriting (TrOCR).', 'info');
-    });
-
-    syncEngineToggleUi();
-
+    // Language popover listeners
     els.langPickerTrigger.addEventListener('click', (e) => {
       e.stopPropagation();
       renderLanguagePickerUi();
@@ -3377,14 +2221,12 @@ ${typstBody}
     els.reOcrAllPagesBtn.addEventListener('click', async () => {
       els.langPickerPopover.classList.add('hidden');
       if (!state.items.length) return;
-      state.items.forEach((item) => {
-        item.status = 'pending';
-        item.forceOcr = true;
-      });
+      state.items.forEach((item) => { item.status = 'pending'; });
       renderSidebarThumbnails();
       await runOcrOnTargetItems(state.items);
     });
 
+    // Cache modal listeners
     els.openCacheModalBtn.addEventListener('click', async () => {
       await refreshCacheUi();
       els.cacheManagerModal.classList.remove('hidden');
@@ -3397,13 +2239,16 @@ ${typstBody}
     els.precacheAllBtn.addEventListener('click', async () => {
       els.precacheAllBtn.disabled = true;
       try {
-        showProgress(10, 'Pre-caching Pandoc WASM...', false);
-        await pandocEngine.ensureInitialized((pct, msg) => showProgress(10 + pct * 0.45, msg, false));
-        showProgress(60, 'Pre-caching Typst WASM...', false);
-        await typstEngine.ensureInitialized((pct, msg) => showProgress(60 + pct * 0.35, msg, false));
+        visionEngine.setDevice(state.vlmBackend);
+        showProgress(10, 'Pre-caching SmolVLM-256M Vision model...', false);
+        await visionEngine.ensureInitialized((pct, msg) => showProgress(pct, msg, false));
+        showProgress(55, 'Pre-caching Pandoc WASM...', false);
+        await pandocEngine.ensureInitialized((pct, msg) => showProgress(55 + pct * 0.25, msg, false));
+        showProgress(82, 'Pre-caching Typst WASM...', false);
+        await typstEngine.ensureInitialized((pct, msg) => showProgress(pct, msg, false));
         await refreshCacheUi();
-        showProgress(100, 'WASM engines cached!', false);
-        showToast('Pre-cached Pandoc and Typst WASM engines.');
+        showProgress(100, 'Vision VLM + WASM engines cached!', false);
+        showToast('Pre-cached Vision VLM and WASM engines.');
         hideProgress(2000);
       } catch (err) {
         showToast(`Pre-cache error: ${err.message}`, 'error');
@@ -3422,6 +2267,7 @@ ${typstBody}
       showToast('Cleared IndexedDB cache.', 'info');
     });
 
+    // Export listeners
     function getMarkdownOrWarn() {
       const md = els.markdownEditor.value.trim();
       if (!md) {
@@ -3504,6 +2350,7 @@ ${typstBody}
     });
     els.closeTypstModalBtn.addEventListener('click', () => els.typstSourceModal.classList.add('hidden'));
 
+    // Formatting & workspace controls
     function applyMarkdownFormatting(type) {
       const ta = els.markdownEditor;
       const start = ta.selectionStart;
@@ -3580,10 +2427,7 @@ ${typstBody}
     });
 
     els.cancelOcrBtn.addEventListener('click', () => {
-      if (state.isOcrRunning) {
-        state.cancelOcrRequested = true;
-        visionEngine.interruptActive();
-      }
+      if (state.isOcrRunning) state.cancelOcrRequested = true;
     });
 
     els.sampleDocBtn.addEventListener('click', loadAndScanSampleBatch);
@@ -3621,16 +2465,17 @@ ${typstBody}
     });
     els.markdownEditor.addEventListener('input', syncPreviewAndStats);
 
+    // Init with Web CPU ('wasm') as default
     syncEngineToggleUi();
     renderLanguagePickerUi();
 
-    els.markdownEditor.value = `# OCR Studio (MuPDF Text-First Router + Dedicated VLM Web Worker)
+    els.markdownEditor.value = `# Vision OCR Studio (Web CPU Default + WebGPU & Tesseract Toggles)
 
-1. **MuPDF Text First**: PDF pages with extractable text use MuPDF directly.
-2. **OCR Fallback**: Scanned/image-only PDF pages and images run through **Tesseract.js v5** (default), **Vision VLM** (dedicated Web Worker with live token streaming), or **TrOCR**.
-- **Mobile Console**: Tap **Console** in the bottom-left to inspect \`[MuPDF]\`, \`[TESS]\`, \`[VLM #...]\`, and error logs.
+- **Default Engine & Compute**: **SmolVLM-256M-Instruct** (\`q4\` quantized) running on **Web CPU (WASM)** locally in your browser (<2 GB footprint).
+- **Optional Toggles**: Switch between **Web CPU** and **WebGPU** acceleration, or toggle to **Tesseract v5** anytime in the top bar.
+- **Exports**: Download as \`.md\`, \`.docx\`, \`.tex\`, \`.typ\`, or compile a vector \`.pdf\` via Typst WASM.
 
-> Click **Sample Scan** or drop a PDF/image to test.
+> Click **Sample Scan** or drop a PDF/image to extract Markdown.
 `;
     syncPreviewAndStats();
     refreshCacheUi();
