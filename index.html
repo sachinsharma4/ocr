@@ -522,7 +522,7 @@
             <i data-lucide="rotate-cw" class="w-3.5 h-3.5"></i>
             <span>Rotate</span>
           </button>
-          <button id="reocrAllBtn" type="button" class="hidden inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition min-h-[34px]" title="Run Tesseract OCR on all pages">
+          <button id="reocrAllBtn" type="button" class="hidden inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition min-h-[34px]" title="Keep PDF text; OCR scanned pages and images">
             <i data-lucide="scan-text" class="w-3.5 h-3.5"></i>
             <span>OCR All</span>
           </button>
@@ -1079,6 +1079,11 @@
               const pixels = pixmap.getPixels();
               const imageData = new ImageData(new Uint8ClampedArray(pixels), width, height);
               ctx.putImageData(imageData, 0, 0);
+              // PDF pages are transparent: paint white behind them
+              ctx.globalCompositeOperation = 'destination-over';
+              ctx.fillStyle = '#ffffff';
+              ctx.fillRect(0, 0, width, height);
+              ctx.globalCompositeOperation = 'source-over';
 
               stext = page.toStructuredText('preserve-whitespace');
               const rawText = (stext.asText() || '').replace(/\u0000/g, '').trim();
@@ -1122,7 +1127,8 @@
         .map((block) => block.replace(/[ \t]+/g, ' ').trim())
         .filter(Boolean);
 
-      let body = paragraphs.join('\n\n') || rawText.trim();
+      let body = (paragraphs.join('\n\n') || rawText.trim())
+        .replace(/<(?=[a-zA-Z\/!?])/g, '\\<');
       if (totalCount > 1) {
         const label = `${itemMeta.title} [MuPDF Text]`;
         body = `<!-- ${label} -->\n\n` + body;
@@ -3067,9 +3073,24 @@ ${body}
           renderSidebarThumbnails();
         }
 
-        showProgress(100, `Ready: ${state.items.length} page(s) loaded. Run OCR when ready.`, false);
+        let textPages = 0;
+        state.items.forEach((item, i) => {
+          if (item.status !== 'pending' || item.kind !== 'pdf' || !item.extractedText) return;
+          item.markdown = formatExtractedPdfTextToMarkdown(item.extractedText, item, i, state.items.length);
+          item.status = 'done';
+          textPages++;
+        });
+        if (textPages) rebuildCombinedMarkdownFromItems();
+        else syncPreviewAndStats();
+        renderSidebarThumbnails();
+
+        const needOcr = state.items.filter((it) => it.status !== 'done').length;
+        const msg = needOcr
+          ? `${textPages} page(s) extracted by MuPDF, ${needOcr} need OCR (Pages -> OCR All).`
+          : `${textPages} page(s) extracted by MuPDF.`;
+        showProgress(100, msg, false);
         hideProgress(2200);
-        showToast(`${files.length} file${files.length === 1 ? '' : 's'} added. Tap Pages -> OCR All when ready.`, 'info');
+        showToast(msg, 'info');
       } finally {
         els.mediaFileInput.value = '';
       }
@@ -3521,13 +3542,7 @@ ${body}
 
     els.reocrAllBtn.addEventListener('click', async () => {
       if (state.isOcrRunning || !state.items.length) return;
-      state.items.forEach((item) => {
-        item.extractedText = '';
-        item.markdown = '';
-        item.confidence = null;
-        item.extractionMethod = 'tesseract';
-      });
-      await runExtractionPipeline(state.items, { forceTesseract: true });
+      await runExtractionPipeline(state.items);
     });
 
     els.clearItemsBtn.addEventListener('click', () => {
